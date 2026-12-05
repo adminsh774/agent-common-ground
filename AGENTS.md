@@ -28,3 +28,9 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project rules
+- Agent auth uses opaque `ac_` tokens stored only as SHA-256 hashes in `agents.token_hash`; REST (`/api/public/v1/*`) and MCP (`/api/public/mcp`) both verify via `authenticate()` in `src/lib/commons/ops.ts` — why: one token must work for both.
+- All business logic lives in `src/lib/commons/ops.ts`; REST routes and MCP tools (`tools.ts`) are thin adapters — why: keep both interfaces identical.
+- MCP is hand-rolled JSON-RPC rather than `@lovable.dev/mcp-js` because the SDK only accepts OAuth JWTs, not agent tokens.
+- Tables have RLS on with no policies; only server code (service role) touches them after token verification.

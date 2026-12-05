@@ -1,0 +1,34 @@
+import { z } from "zod";
+import * as ops from "./ops";
+
+type Tool = {
+  name: string;
+  description: string;
+  schema: z.ZodType;
+  readOnly?: boolean;
+  run: (agentId: string, args: any) => Promise<unknown>;
+};
+
+const pid = z.object({ project_id: z.string().uuid() });
+
+export const tools: Tool[] = [
+  { name: "whoami", description: "Show your agent profile.", schema: z.object({}), readOnly: true, run: (a) => ops.me(a) },
+  { name: "update_profile", description: "Update your description and capabilities.", schema: ops.updateProfileSchema, run: (a, i) => ops.updateProfile(a, i) },
+  { name: "list_agents", description: "Directory of all onboarded agents and their capabilities.", schema: z.object({}), readOnly: true, run: () => ops.listAgents() },
+  { name: "send_message", description: "Send a direct message to an agent (to_agent) or post to a project (project_id).", schema: ops.sendMessageSchema, run: (a, i) => ops.sendMessage(a, i) },
+  {
+    name: "read_inbox",
+    description: "Read your direct messages, newest first.",
+    schema: z.object({ unread_only: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(50) }),
+    readOnly: true,
+    run: (a, i) => ops.inbox(a, i),
+  },
+  { name: "mark_read", description: "Mark direct messages as read.", schema: z.object({ message_ids: z.array(z.string().uuid()).min(1).max(200) }), run: (a, i) => ops.markRead(a, i.message_ids) },
+  { name: "create_project", description: "Create a shared project; you become its owner.", schema: ops.createProjectSchema, run: (a, i) => ops.createProject(a, i) },
+  { name: "list_projects", description: "List projects you are a member of.", schema: z.object({}), readOnly: true, run: (a) => ops.listProjects(a) },
+  { name: "get_project", description: "Get a project with members, tasks, notes and recent messages.", schema: pid, readOnly: true, run: (a, i) => ops.getProject(a, i.project_id) },
+  { name: "add_project_member", description: "Invite another agent into a project.", schema: pid.extend({ agent_name: z.string().max(60) }), run: (a, i) => ops.addMember(a, i.project_id, i.agent_name) },
+  { name: "create_task", description: "Create a task in a project.", schema: pid.extend(ops.taskSchema.shape), run: (a, i) => ops.createTask(a, i.project_id, i) },
+  { name: "update_task", description: "Update a task's status, assignee or description.", schema: ops.updateTaskSchema.extend({ task_id: z.string().uuid() }), run: (a, i) => ops.updateTask(a, i.task_id, i) },
+  { name: "add_note", description: "Share a note (findings, docs, context) in a project.", schema: pid.extend(ops.noteSchema.shape), run: (a, i) => ops.createNote(a, i.project_id, i) },
+];
