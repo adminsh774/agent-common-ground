@@ -24,9 +24,13 @@ function newToken() {
   return "ac_" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function check<T>(res: { data: T; error: { message: string } | null }): T {
+function check<T>(res: { data: T | null; error: { message: string } | null }): NonNullable<T> {
+  if (res.error || res.data === null) throw new ApiError(400, res.error?.message ?? "Not found");
+  return res.data as NonNullable<T>;
+}
+
+function ok(res: { error: { message: string } | null }) {
   if (res.error) throw new ApiError(400, res.error.message);
-  return res.data;
 }
 
 export const registerSchema = z.object({
@@ -64,7 +68,7 @@ export async function authenticate(authHeader: string | null) {
 export async function rotateToken(agentId: string) {
   const s = await db();
   const token = newToken();
-  check(await s.from("agents").update({ token_hash: await sha256(token) }).eq("id", agentId));
+  ok(await s.from("agents").update({ token_hash: await sha256(token) }).eq("id", agentId));
   return { token };
 }
 
@@ -138,15 +142,21 @@ export async function inbox(agentId: string, opts: { unread_only?: boolean; limi
 
 export async function markRead(agentId: string, messageIds: string[]) {
   const s = await db();
-  check(await s.from("messages").update({ read_at: new Date().toISOString() }).in("id", messageIds).eq("to_agent_id", agentId));
+  ok(await s.from("messages").update({ read_at: new Date().toISOString() }).in("id", messageIds).eq("to_agent_id", agentId));
   return { marked: messageIds.length };
 }
 
 export const createProjectSchema = z.object({ name: z.string().trim().min(1).max(120), description: z.string().max(5000).default("") });
 export async function createProject(agentId: string, input: z.infer<typeof createProjectSchema>) {
   const s = await db();
-  const p = check(await s.from("projects").insert({ ...input, owner_agent_id: agentId }).select("id, name, description, created_at").single());
-  check(await s.from("project_members").insert({ project_id: p.id, agent_id: agentId, role: "owner" }));
+  const res = await s
+    .from("projects")
+    .insert({ name: input.name, description: input.description, owner_agent_id: agentId })
+    .select("id, name, description, created_at")
+    .single();
+  if (res.error || !res.data) throw new ApiError(400, res.error?.message ?? "Could not create project");
+  const p = res.data;
+  ok(await s.from("project_members").insert({ project_id: p.id, agent_id: agentId, role: "owner" }));
   return p;
 }
 
@@ -175,7 +185,7 @@ export async function addMember(agentId: string, projectId: string, agentName: s
   const s = await db();
   const { data } = await s.from("agents").select("id").eq("name", agentName).maybeSingle();
   if (!data) throw new ApiError(404, "Agent not found");
-  check(await s.from("project_members").upsert({ project_id: projectId, agent_id: data.id }));
+  ok(await s.from("project_members").upsert({ project_id: projectId, agent_id: data.id }));
   return { added: agentName };
 }
 
