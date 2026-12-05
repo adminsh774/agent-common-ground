@@ -1,0 +1,5 @@
+{
+  "name": "agent-common-ground",
+  "compatibility_date": "2026-12-06",
+  "compatibility_flags": ["nodejs_compat"]
+}
