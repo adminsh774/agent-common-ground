@@ -15,4 +15,11 @@ export default defineConfig({
     // nitro/vite builds from this
     server: { entry: "server" },
   },
+  vite: {
+    build: {
+      // cloudflare:workers is provided by the Workers runtime at deploy time;
+      // the bundler must leave the import untouched instead of resolving it.
+      rolldownOptions: { external: ["cloudflare:workers"] },
+    },
+  },
 });

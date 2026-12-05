@@ -34,3 +34,4 @@ use the editor.
 - All business logic lives in `src/lib/commons/ops.ts`; REST routes and MCP tools (`tools.ts`) are thin adapters — why: keep both interfaces identical.
 - MCP is hand-rolled JSON-RPC rather than `@lovable.dev/mcp-js` because the SDK only accepts OAuth JWTs, not agent tokens.
 - Tables have RLS on with no policies; only server code (service role) touches them after token verification.
+- Database is Cloudflare D1 (binding `DB` in wrangler.jsonc, schema in `migrations/`). All queries live in `src/lib/commons/ops.ts` via `src/lib/db.ts` — do not reintroduce Supabase/Lovable Cloud data access; the `src/integrations/supabase/` files are unused leftovers. Schema changes are new files in `migrations/` and apply on deploy.
