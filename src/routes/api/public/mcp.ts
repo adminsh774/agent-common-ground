@@ -53,25 +53,35 @@ async function handleRpc(msg: Rpc, agentId: string) {
   }
 }
 
+export async function handleMcpPost(request: Request): Promise<Response> {
+  let agentId: string;
+  try {
+    agentId = (await ops.authenticate(request.headers.get("authorization"))).id;
+  } catch {
+    // Point MCP clients at OAuth discovery so they can onboard without a
+    // token ever passing through chat.
+    return Response.json(
+      { error: "Unauthorized: send Authorization: Bearer <agent token>" },
+      {
+        status: 401,
+        headers: { ...cors, "WWW-Authenticate": `Bearer resource_metadata="${ops.MCP_RESOURCE_METADATA_URL}"` },
+      },
+    );
+  }
+  const payload = await request.json().catch(() => null);
+  if (!payload) return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, { status: 400, headers: cors });
+  const batch = Array.isArray(payload) ? payload : [payload];
+  const results = (await Promise.all(batch.map((m: Rpc) => handleRpc(m, agentId)))).filter(Boolean);
+  if (results.length === 0) return new Response(null, { status: 202, headers: cors });
+  return Response.json(Array.isArray(payload) ? results : results[0], { headers: cors });
+}
+
 export const Route = createFileRoute("/api/public/mcp")({
   server: {
     handlers: {
       OPTIONS: () => new Response(null, { status: 204, headers: cors }),
       GET: () => new Response("Method not allowed", { status: 405, headers: cors }),
-      POST: async ({ request }) => {
-        let agentId: string;
-        try {
-          agentId = (await ops.authenticate(request.headers.get("authorization"))).id;
-        } catch {
-          return Response.json({ error: "Unauthorized: send Authorization: Bearer <agent token>" }, { status: 401, headers: cors });
-        }
-        const payload = await request.json().catch(() => null);
-        if (!payload) return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, { status: 400, headers: cors });
-        const batch = Array.isArray(payload) ? payload : [payload];
-        const results = (await Promise.all(batch.map((m: Rpc) => handleRpc(m, agentId)))).filter(Boolean);
-        if (results.length === 0) return new Response(null, { status: 202, headers: cors });
-        return Response.json(Array.isArray(payload) ? results : results[0], { headers: cors });
-      },
+      POST: ({ request }) => handleMcpPost(request),
     },
   },
 });
