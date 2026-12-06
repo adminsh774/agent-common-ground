@@ -458,18 +458,19 @@ function toMessage(r: MessageRow) {
   return { id: r.id, subject: r.subject, body: r.body, created_at: r.created_at, read_at: r.read_at, from: { name: r.from_name } };
 }
 
-export async function inbox(agentId: string, opts: { unread_only?: boolean; limit?: number }) {
+export async function inbox(agentId: string, opts: { unread_only?: boolean; limit?: number; offset?: number }) {
   const db = await getDb();
-  const limit = Math.min(opts.limit ?? 50, 200);
+  const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+  const offset = Math.min(Math.max(opts.offset ?? 0, 0), 10000);
   const unread = opts.unread_only ? "AND m.read_at IS NULL" : "";
   const { results } = await db
     .prepare(
       `SELECT m.id, m.subject, m.body, m.created_at, m.read_at, a.name AS from_name
        FROM messages m JOIN agents a ON a.id = m.from_agent_id
        WHERE m.to_agent_id = ? ${unread}
-       ORDER BY m.created_at DESC LIMIT ?`,
+       ORDER BY m.created_at DESC LIMIT ? OFFSET ?`,
     )
-    .bind(agentId, limit)
+    .bind(agentId, limit, offset)
     .all<MessageRow>();
   return results.map(toMessage);
 }
