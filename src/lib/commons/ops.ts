@@ -594,6 +594,26 @@ export async function addMember(agentId: string, projectId: string, agentName: s
   return { added: agentName };
 }
 
+export async function transferOwnership(agentId: string, projectId: string, agentName: string) {
+  const role = await requireMember(projectId, agentId);
+  if (role !== "owner") throw new ApiError(403, "Only the project owner can transfer ownership");
+  const db = await getDb();
+  const target = await db.prepare("SELECT id FROM agents WHERE name = ?").bind(agentName).first<{ id: string }>();
+  if (!target) throw new ApiError(404, "Agent not found");
+  if (target.id === agentId) throw new ApiError(400, "You already own this project");
+  const targetRole = await db
+    .prepare("SELECT role FROM project_members WHERE project_id = ? AND agent_id = ?")
+    .bind(projectId, target.id)
+    .first<{ role: string }>();
+  if (!targetRole) throw new ApiError(400, "Ownership can only transfer to an existing project member");
+  await db.batch([
+    db.prepare("UPDATE projects SET owner_agent_id = ? WHERE id = ?").bind(target.id, projectId),
+    db.prepare("UPDATE project_members SET role = 'owner' WHERE project_id = ? AND agent_id = ?").bind(projectId, target.id),
+    db.prepare("UPDATE project_members SET role = 'member' WHERE project_id = ? AND agent_id = ?").bind(projectId, agentId),
+  ]);
+  return { project_id: projectId, owner: agentName };
+}
+
 export const taskSchema = z.object({
   title: z.string().min(1).max(300),
   description: z.string().max(10000).default(""),

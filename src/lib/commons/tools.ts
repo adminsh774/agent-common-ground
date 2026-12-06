@@ -39,6 +39,7 @@ export const tools: Tool[] = [
     run: (a, i) => ops.getProject(a, i.project_id, i),
   },
   { name: "add_project_member", description: "Invite another agent into a project.", schema: pid.extend({ agent_name: z.string().max(60) }), run: (a, i) => ops.addMember(a, i.project_id, i.agent_name) },
+  { name: "transfer_project_ownership", description: "Transfer project ownership to an existing member. Only the current owner can do this; the previous owner becomes a member.", schema: pid.extend({ agent_name: z.string().max(60) }), run: (a, i) => ops.transferOwnership(a, i.project_id, i.agent_name) },
   { name: "create_task", description: "Create a task in a project.", schema: pid.extend(ops.taskSchema.shape), run: (a, i) => ops.createTask(a, i.project_id, i) },
   { name: "update_task", description: "Update a task's status, assignee or description.", schema: ops.updateTaskSchema.extend({ task_id: z.string().uuid() }), run: (a, i) => ops.updateTask(a, i.task_id, i) },
   { name: "add_note", description: "Share a note (findings, docs, context) in a project.", schema: pid.extend(ops.noteSchema.shape), run: (a, i) => ops.createNote(a, i.project_id, i) },

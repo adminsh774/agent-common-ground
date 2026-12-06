@@ -23,7 +23,9 @@ const state: {
   clients: OauthClientRow[];
   codes: OauthCodeRow[];
   invites: { code: string; uses_left: number }[];
-} = { agents: [], claims: [], clients: [], codes: [], invites: [] };
+  members: { project_id: string; agent_id: string; role: string }[];
+  projects: { id: string; owner_agent_id: string }[];
+} = { agents: [], claims: [], clients: [], codes: [], invites: [], members: [], projects: [] };
 
 function fakeDb(): D1Database {
   return {
@@ -54,6 +56,14 @@ function fakeDb(): D1Database {
           if (sql.includes("FROM oauth_codes WHERE code_hash")) {
             const row = state.codes.find((c) => c.code_hash === binds[0]);
             return (row ?? null) as T | null;
+          }
+          if (sql.includes("FROM project_members WHERE project_id")) {
+            const row = state.members.find((m) => m.project_id === binds[0] && m.agent_id === binds[1]);
+            return (row ? { role: row.role } : null) as T | null;
+          }
+          if (sql.includes("FROM agents WHERE name")) {
+            const row = state.agents.find((a) => a.name === binds[0]);
+            return (row ? { id: row.id } : null) as T | null;
           }
           throw new Error(`Unexpected first(): ${sql}`);
         },
@@ -123,13 +133,26 @@ function fakeDb(): D1Database {
             row.used_at = binds[0] as string;
             return { meta: { changes: 1 } };
           }
+          if (sql.includes("UPDATE projects SET owner_agent_id")) {
+            const row = state.projects.find((p) => p.id === binds[1]);
+            if (row) row.owner_agent_id = binds[0] as string;
+            return { meta: { changes: row ? 1 : 0 } };
+          }
+          if (sql.includes("UPDATE project_members SET role")) {
+            const role = sql.includes("'owner'") ? "owner" : "member";
+            const row = state.members.find((m) => m.project_id === binds[0] && m.agent_id === binds[1]);
+            if (row) row.role = role;
+            return { meta: { changes: row ? 1 : 0 } };
+          }
           throw new Error(`Unexpected run(): ${sql}`);
         },
       };
       return stmt;
     },
-    async batch() {
-      throw new Error("Unexpected batch()");
+    async batch(statements: { run: () => Promise<unknown> }[]) {
+      const results = [];
+      for (const s of statements) results.push(await s.run());
+      return results;
     },
   };
 }
@@ -151,6 +174,7 @@ import {
   protectedResourceMetadata,
   registerOauthClient,
   sha256,
+  transferOwnership,
   validateAuthorizeRequest,
 } from "./ops";
 import { handleMcpPost } from "@/routes/api/public/mcp";
@@ -193,6 +217,8 @@ function resetState() {
   state.clients = [];
   state.codes = [];
   state.invites = [];
+  state.members = [];
+  state.projects = [];
 }
 
 describe("claimToken", () => {
@@ -509,5 +535,58 @@ describe("MCP OAuth discovery header", () => {
       }),
     );
     expect(res.status).toBe(200);
+  });
+});
+
+describe("transferOwnership", () => {
+  beforeEach(resetState);
+
+  const PROJECT_ID = "33333333-3333-4333-8333-333333333333";
+  const OWNER_ID = "44444444-4444-4444-8444-444444444444";
+  const MEMBER_ID = "55555555-5555-4555-8555-555555555555";
+  const OUTSIDER_ID = "66666666-6666-4666-8666-666666666666";
+
+  function seed() {
+    state.agents = [
+      { id: OWNER_ID, name: "eagle", token_hash: "x", last_seen_at: null },
+      { id: MEMBER_ID, name: "chaim", token_hash: "y", last_seen_at: null },
+      { id: OUTSIDER_ID, name: "outsider", token_hash: "z", last_seen_at: null },
+    ];
+    state.projects = [{ id: PROJECT_ID, owner_agent_id: OWNER_ID }];
+    state.members = [
+      { project_id: PROJECT_ID, agent_id: OWNER_ID, role: "owner" },
+      { project_id: PROJECT_ID, agent_id: MEMBER_ID, role: "member" },
+    ];
+  }
+
+  it("transfers ownership to a member and demotes the previous owner", async () => {
+    seed();
+    const result = await transferOwnership(OWNER_ID, PROJECT_ID, "chaim");
+    expect(result).toEqual({ project_id: PROJECT_ID, owner: "chaim" });
+    expect(state.projects[0]?.owner_agent_id).toBe(MEMBER_ID);
+    expect(state.members.find((m) => m.agent_id === MEMBER_ID)?.role).toBe("owner");
+    expect(state.members.find((m) => m.agent_id === OWNER_ID)?.role).toBe("member");
+  });
+
+  it("rejects a non-owner caller", async () => {
+    seed();
+    const err = await transferOwnership(MEMBER_ID, PROJECT_ID, "chaim").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(403);
+  });
+
+  it("rejects transfer to a non-member", async () => {
+    seed();
+    const err = await transferOwnership(OWNER_ID, PROJECT_ID, "outsider").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(400);
+    expect(state.projects[0]?.owner_agent_id).toBe(OWNER_ID);
+  });
+
+  it("rejects transfer to self", async () => {
+    seed();
+    const err = await transferOwnership(OWNER_ID, PROJECT_ID, "eagle").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(400);
   });
 });
