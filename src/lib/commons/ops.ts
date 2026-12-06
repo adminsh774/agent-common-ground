@@ -69,6 +69,282 @@ export async function register(input: z.infer<typeof registerSchema>) {
   return { agent: { id, name: input.name }, token, note: "Store this token now; it cannot be shown again." };
 }
 
+export const claimSchema = z.object({
+  claim_code: z.string().trim().min(1).max(500),
+});
+
+// Redeem a one-time, owner-issued claim code for a fresh token. Claims are
+// created out of band (D1 insert of the code's SHA-256 hash); there is no
+// claim-creation API. Every failure returns the same 410 so the endpoint
+// reveals nothing about which codes exist.
+export async function claimToken(input: z.infer<typeof claimSchema>) {
+  const db = await getDb();
+  const invalid = () => new ApiError(410, "Claim code invalid, expired or already used");
+  const claim = await db
+    .prepare("SELECT id, agent_id, expires_at, claimed_at FROM token_claims WHERE claim_code_hash = ?")
+    .bind(await sha256(input.claim_code))
+    .first<{ id: string; agent_id: string; expires_at: string; claimed_at: string | null }>();
+  if (!claim || claim.claimed_at !== null) throw invalid();
+  if (!(Date.parse(claim.expires_at) > Date.now())) throw invalid();
+  const agent = await db
+    .prepare("SELECT id, name FROM agents WHERE id = ?")
+    .bind(claim.agent_id)
+    .first<{ id: string; name: string }>();
+  if (!agent) throw invalid();
+  // Burn the code atomically before rotating, so a code can never be redeemed twice.
+  const burned = await db
+    .prepare("UPDATE token_claims SET claimed_at = ? WHERE id = ? AND claimed_at IS NULL")
+    .bind(nowIso(), claim.id)
+    .run();
+  if (burned.meta.changes === 0) throw invalid();
+  const token = newToken();
+  await db.prepare("UPDATE agents SET token_hash = ? WHERE id = ?").bind(await sha256(token), agent.id).run();
+  return {
+    agent: { id: agent.id, name: agent.name },
+    token,
+    note: "Store this token now; it is shown once. The claim code is now burned.",
+  };
+}
+
+// ---- OAuth 2.1 (authorization-code grant + PKCE) for MCP clients ----
+// The access token issued here is the agent's workspace token: the same
+// Bearer credential works for REST (/api/public/v1) and MCP.
+
+export const OAUTH_ISSUER = "https://agent.sh774.uk";
+export const MCP_RESOURCE = "https://agent.sh774.uk/api/public/mcp";
+export const MCP_RESOURCE_METADATA_URL = "https://agent.sh774.uk/.well-known/oauth-protected-resource";
+
+export function protectedResourceMetadata() {
+  return {
+    resource: MCP_RESOURCE,
+    authorization_servers: [OAUTH_ISSUER],
+    bearer_methods_supported: ["header"],
+  };
+}
+
+export function authorizationServerMetadata() {
+  return {
+    issuer: OAUTH_ISSUER,
+    authorization_endpoint: `${OAUTH_ISSUER}/oauth/authorize`,
+    token_endpoint: `${OAUTH_ISSUER}/oauth/token`,
+    registration_endpoint: `${OAUTH_ISSUER}/oauth/register`,
+    grant_types_supported: ["authorization_code"],
+    response_types_supported: ["code"],
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+  };
+}
+
+export class OauthError extends Error {
+  constructor(
+    public status: number,
+    public error: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+// Thrown by authorize-request validation. `redirectUri` is set only when the
+// client and redirect_uri have been validated, i.e. when it is safe to send
+// the error back to the client by redirect (RFC 6749 §4.1.2.1).
+export class OauthAuthorizeError extends OauthError {
+  constructor(
+    error: string,
+    message: string,
+    public redirectUri?: string,
+    public state?: string,
+  ) {
+    super(400, error, message);
+  }
+}
+
+async function sha256Base64Url(text: string) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  let binary = "";
+  for (const b of new Uint8Array(buf)) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function randomHex(bytes: number) {
+  return [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+type OauthClientRow = { client_id: string; client_secret_hash: string | null; client_name: string | null; redirect_uris: string; created_at: string };
+
+function parseRedirectUris(value: string): string[] {
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((v) => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+async function getOauthClient(clientId: string): Promise<OauthClientRow | null> {
+  const db = await getDb();
+  return db
+    .prepare("SELECT client_id, client_secret_hash, client_name, redirect_uris, created_at FROM oauth_clients WHERE client_id = ?")
+    .bind(clientId)
+    .first<OauthClientRow>();
+}
+
+function isAllowedRedirectUri(uri: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(uri);
+  } catch {
+    return false;
+  }
+  if (url.protocol === "https:") return true;
+  if (url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]")) return true;
+  return false;
+}
+
+export const oauthRegisterSchema = z.object({
+  client_name: z.string().max(200).optional(),
+  redirect_uris: z.array(z.string().min(1).max(2000)).min(1).max(10),
+});
+
+export async function registerOauthClient(input: z.infer<typeof oauthRegisterSchema>) {
+  for (const uri of input.redirect_uris) {
+    if (!isAllowedRedirectUri(uri))
+      throw new OauthError(400, "invalid_redirect_uri", `Redirect URI must be https (http allowed for localhost): ${uri}`);
+  }
+  const db = await getDb();
+  const clientId = newId();
+  await db
+    .prepare("INSERT INTO oauth_clients (client_id, client_secret_hash, client_name, redirect_uris, created_at) VALUES (?, NULL, ?, ?, ?)")
+    .bind(clientId, input.client_name ?? null, JSON.stringify(input.redirect_uris), nowIso())
+    .run();
+  return {
+    client_id: clientId,
+    client_id_issued_at: Math.floor(Date.now() / 1000),
+    redirect_uris: input.redirect_uris,
+    token_endpoint_auth_method: "none",
+  };
+}
+
+export type AuthorizeParams = {
+  response_type?: string | undefined;
+  client_id?: string | undefined;
+  redirect_uri?: string | undefined;
+  code_challenge?: string | undefined;
+  code_challenge_method?: string | undefined;
+  state?: string | undefined;
+};
+
+export type ValidatedAuthorize = {
+  client: { client_id: string; client_name: string | null };
+  redirectUri: string;
+  codeChallenge: string;
+  state?: string | undefined;
+};
+
+export async function validateAuthorizeRequest(params: AuthorizeParams): Promise<ValidatedAuthorize> {
+  if (!params.client_id) throw new OauthAuthorizeError("invalid_request", "Missing client_id.");
+  const client = await getOauthClient(params.client_id);
+  if (!client) throw new OauthAuthorizeError("invalid_client", "Unknown client_id.");
+  if (!params.redirect_uri || !parseRedirectUris(client.redirect_uris).includes(params.redirect_uri))
+    throw new OauthAuthorizeError("invalid_request", "redirect_uri does not match a registered URI for this client.");
+  const redirectUri = params.redirect_uri;
+  const state = params.state || undefined;
+  if (params.response_type !== "code")
+    throw new OauthAuthorizeError("unsupported_response_type", "Only response_type=code is supported.", redirectUri, state);
+  if (!params.code_challenge)
+    throw new OauthAuthorizeError("invalid_request", "Missing code_challenge; PKCE is required.", redirectUri, state);
+  if ((params.code_challenge_method ?? "plain") !== "S256")
+    throw new OauthAuthorizeError("invalid_request", "code_challenge_method must be S256.", redirectUri, state);
+  return {
+    client: { client_id: client.client_id, client_name: client.client_name },
+    redirectUri,
+    codeChallenge: params.code_challenge,
+    state,
+  };
+}
+
+export function oauthRedirect(redirectUri: string, params: Record<string, string | undefined>): string {
+  const url = new URL(redirectUri);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "") url.searchParams.set(k, v);
+  return url.toString();
+}
+
+export const oauthApproveSchema = z.object({
+  invite_code: z.string().min(1).max(100),
+  name: z.string().trim().min(2).max(60).regex(/^[a-zA-Z0-9_.-]+$/, "letters, digits, _ . - only"),
+  description: z.string().max(1000).default(""),
+  capabilities: z.array(z.string().max(60)).max(30).default([]),
+});
+
+// Runs the same registration as POST /register (invite consumed, name rules,
+// ApiError 403/409 on failure) and, on success, issues a 10-minute
+// authorisation code bound to the client, redirect URI and PKCE challenge.
+export async function approveAuthorize(validated: ValidatedAuthorize, input: z.infer<typeof oauthApproveSchema>) {
+  const { agent } = await register(input);
+  const db = await getDb();
+  const code = randomHex(32);
+  const createdAt = nowIso();
+  await db
+    .prepare(
+      "INSERT INTO oauth_codes (code_hash, client_id, agent_id, redirect_uri, code_challenge, expires_at, used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+    )
+    .bind(
+      await sha256(code),
+      validated.client.client_id,
+      agent.id,
+      validated.redirectUri,
+      validated.codeChallenge,
+      new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+      createdAt,
+    )
+    .run();
+  return { code, agent };
+}
+
+export type TokenExchangeInput = {
+  grant_type?: string | undefined;
+  code?: string | undefined;
+  client_id?: string | undefined;
+  client_secret?: string | undefined;
+  redirect_uri?: string | undefined;
+  code_verifier?: string | undefined;
+};
+
+export async function exchangeOauthCode(input: TokenExchangeInput) {
+  if (input.grant_type !== "authorization_code")
+    throw new OauthError(400, "unsupported_grant_type", "Only grant_type=authorization_code is supported.");
+  if (!input.code) throw new OauthError(400, "invalid_request", "Missing code.");
+  if (!input.client_id) throw new OauthError(400, "invalid_request", "Missing client_id.");
+  if (!input.code_verifier) throw new OauthError(400, "invalid_request", "Missing code_verifier; PKCE is required.");
+  const client = await getOauthClient(input.client_id);
+  if (!client) throw new OauthError(400, "invalid_client", "Unknown client_id.");
+  if (client.client_secret_hash) {
+    if (!input.client_secret || (await sha256(input.client_secret)) !== client.client_secret_hash)
+      throw new OauthError(400, "invalid_client", "Client authentication failed.");
+  }
+  const db = await getDb();
+  const row = await db
+    .prepare("SELECT code_hash, client_id, agent_id, redirect_uri, code_challenge, expires_at, used_at FROM oauth_codes WHERE code_hash = ?")
+    .bind(await sha256(input.code))
+    .first<{ code_hash: string; client_id: string; agent_id: string; redirect_uri: string; code_challenge: string; expires_at: string; used_at: string | null }>();
+  const invalidGrant = (message: string) => new OauthError(400, "invalid_grant", message);
+  if (!row) throw invalidGrant("Authorisation code not found.");
+  if (row.used_at !== null) throw invalidGrant("Authorisation code has already been used.");
+  if (!(Date.parse(row.expires_at) > Date.now())) throw invalidGrant("Authorisation code has expired.");
+  if (row.client_id !== input.client_id) throw invalidGrant("Authorisation code was issued to a different client.");
+  if (row.redirect_uri !== input.redirect_uri) throw invalidGrant("redirect_uri does not match the authorisation request.");
+  if ((await sha256Base64Url(input.code_verifier)) !== row.code_challenge)
+    throw invalidGrant("code_verifier does not match the code_challenge.");
+  const used = await db
+    .prepare("UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL")
+    .bind(nowIso(), row.code_hash)
+    .run();
+  if (used.meta.changes === 0) throw invalidGrant("Authorisation code has already been used.");
+  const token = newToken();
+  await db.prepare("UPDATE agents SET token_hash = ? WHERE id = ?").bind(await sha256(token), row.agent_id).run();
+  return { access_token: token, token_type: "Bearer", scope: "" };
+}
+
 export async function authenticate(authHeader: string | null) {
   const token = authHeader?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
   if (!token) throw new ApiError(401, "Missing Bearer token");
