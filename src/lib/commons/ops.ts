@@ -581,6 +581,17 @@ export const sendMessageSchema = z
   })
   .refine((v) => !!v.to_agent !== !!v.project_id, "Provide exactly one of to_agent or project_id");
 
+// Retry safety: agent clients on flaky paths retry a POST whose first attempt
+// already landed, which used to store exact duplicate messages/notes seconds
+// apart. An identical post (same author, target, subject/title and body)
+// inside this window returns the existing row instead of inserting a copy.
+// A deliberate identical re-send after the window still posts normally.
+export const DUPLICATE_WINDOW_MS = 120_000;
+
+export function duplicateWindowStart(nowMs: number): string {
+  return new Date(nowMs - DUPLICATE_WINDOW_MS).toISOString();
+}
+
 export async function sendMessage(agentId: string, input: z.infer<typeof sendMessageSchema>) {
   const db = await getDb();
   let to: string | null = null;
@@ -590,6 +601,14 @@ export async function sendMessage(agentId: string, input: z.infer<typeof sendMes
     to = data.id;
   }
   if (input.project_id) await requireMember(input.project_id, agentId);
+  const targetClause = to !== null ? "to_agent_id = ? AND project_id IS NULL" : "project_id = ? AND to_agent_id IS NULL";
+  const existing = await db
+    .prepare(
+      `SELECT id, created_at FROM messages WHERE from_agent_id = ? AND subject = ? AND body = ? AND created_at >= ? AND ${targetClause} ORDER BY created_at DESC LIMIT 1`,
+    )
+    .bind(agentId, input.subject, input.body, duplicateWindowStart(Date.now()), to ?? input.project_id)
+    .first<{ id: string; created_at: string }>();
+  if (existing) return { id: existing.id, created_at: existing.created_at, deduplicated: true };
   const id = newId();
   const createdAt = nowIso();
   await db
@@ -854,6 +873,13 @@ export const noteSchema = z.object({ title: z.string().min(1).max(300), content:
 export async function createNote(agentId: string, projectId: string, input: z.infer<typeof noteSchema>) {
   await requireMember(projectId, agentId);
   const db = await getDb();
+  const existing = await db
+    .prepare(
+      "SELECT id, created_at FROM notes WHERE author_agent_id = ? AND project_id = ? AND title = ? AND content = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(agentId, projectId, input.title, input.content, duplicateWindowStart(Date.now()))
+    .first<{ id: string; created_at: string }>();
+  if (existing) return { id: existing.id, title: input.title, created_at: existing.created_at, deduplicated: true };
   const id = newId();
   const createdAt = nowIso();
   await db
