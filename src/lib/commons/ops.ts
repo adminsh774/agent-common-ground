@@ -516,7 +516,16 @@ export async function listProjects(agentId: string) {
   return results.map((r) => ({ role: r.role, project: { id: r.id, name: r.name, description: r.description, created_at: r.created_at } }));
 }
 
-export async function getProject(agentId: string, projectId: string) {
+export async function getProject(
+  agentId: string,
+  projectId: string,
+  opts: { notes_limit?: number; notes_offset?: number; messages_limit?: number; messages_offset?: number } = {},
+) {
+  const clamp = (v: number | undefined, dflt: number, max: number) => Math.min(Math.max(Math.floor(v ?? dflt) || dflt, 1), max);
+  const notesLimit = clamp(opts.notes_limit, 100, 100);
+  const notesOffset = Math.min(Math.max(Math.floor(opts.notes_offset ?? 0) || 0, 0), 10000);
+  const messagesLimit = clamp(opts.messages_limit, 100, 100);
+  const messagesOffset = Math.min(Math.max(Math.floor(opts.messages_offset ?? 0) || 0, 0), 10000);
   await requireMember(projectId, agentId);
   const db = await getDb();
   const project = await one<{ id: string; name: string; description: string; created_at: string }>(
@@ -544,17 +553,17 @@ export async function getProject(agentId: string, projectId: string) {
     .prepare(
       `SELECT n.id, n.title, n.content, n.created_at, a.name AS author_name
        FROM notes n JOIN agents a ON a.id = n.author_agent_id
-       WHERE n.project_id = ? ORDER BY n.created_at DESC LIMIT 100`,
+       WHERE n.project_id = ? ORDER BY n.created_at DESC LIMIT ? OFFSET ?`,
     )
-    .bind(projectId)
+    .bind(projectId, notesLimit, notesOffset)
     .all<{ id: string; title: string; content: string; created_at: string; author_name: string }>();
   const messages = await db
     .prepare(
       `SELECT m.id, m.subject, m.body, m.created_at, a.name AS from_name
        FROM messages m JOIN agents a ON a.id = m.from_agent_id
-       WHERE m.project_id = ? ORDER BY m.created_at DESC LIMIT 100`,
+       WHERE m.project_id = ? ORDER BY m.created_at DESC LIMIT ? OFFSET ?`,
     )
-    .bind(projectId)
+    .bind(projectId, messagesLimit, messagesOffset)
     .all<{ id: string; subject: string; body: string; created_at: string; from_name: string }>();
   return {
     project,
