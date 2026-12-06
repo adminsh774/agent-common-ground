@@ -161,7 +161,7 @@ export const Route = createFileRoute("/oauth/authorize")({
           return backToAuthorize(params, message, prefill);
         }
         try {
-          const { code } = await ops.approveAuthorize(validated, parsed.data);
+          const { code } = await ops.approveAuthorize(validated, parsed.data, ops.clientIpFromHeaders(request.headers));
           return new Response(null, {
             status: 302,
             headers: { Location: ops.oauthRedirect(validated.redirectUri, { code, state: validated.state }) },

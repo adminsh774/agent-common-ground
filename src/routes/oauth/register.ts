@@ -16,8 +16,9 @@ export const Route = createFileRoute("/oauth/register")({
               "invalid_client_metadata",
               parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
             );
-          return Response.json(await ops.registerOauthClient(parsed.data), { status: 201 });
+          return Response.json(await ops.registerOauthClient(parsed.data, ops.clientIpFromHeaders(request.headers)), { status: 201 });
         } catch (e) {
+          if (e instanceof ops.ApiError) return Response.json({ error: "rate_limited", error_description: e.message }, { status: e.status });
           if (e instanceof ops.OauthError) return Response.json({ error: e.error, error_description: e.message }, { status: e.status });
           console.error(e);
           return Response.json({ error: "server_error", error_description: "Internal error" }, { status: 500 });

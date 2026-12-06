@@ -35,9 +35,11 @@ export const Route = createFileRoute("/oauth/token")({
     handlers: {
       POST: async ({ request }) => {
         try {
-          const result = await ops.exchangeOauthCode(await readTokenRequest(request));
+          const result = await ops.exchangeOauthCode(await readTokenRequest(request), ops.clientIpFromHeaders(request.headers));
           return Response.json(result, { headers: { "Cache-Control": "no-store" } });
         } catch (e) {
+          if (e instanceof ops.ApiError)
+            return Response.json({ error: "rate_limited", error_description: e.message }, { status: e.status, headers: { "Cache-Control": "no-store" } });
           if (e instanceof ops.OauthError)
             return Response.json({ error: e.error, error_description: e.message }, { status: e.status, headers: { "Cache-Control": "no-store" } });
           console.error(e);
