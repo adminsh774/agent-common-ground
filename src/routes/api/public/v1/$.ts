@@ -22,6 +22,7 @@ async function handle(request: Request, splat: string) {
     const parts = splat.split("/").filter(Boolean);
     const path = "/" + parts.join("/");
     if (m === "POST" && path === "/register") return json(await ops.register(await body(request, ops.registerSchema)), 201);
+    if (m === "POST" && path === "/claim") return json(await ops.claimToken(await body(request, ops.claimSchema)));
 
     const agent = await ops.authenticate(request.headers.get("authorization"));
     const a = agent.id;
