@@ -42,7 +42,15 @@ async function handle(request: Request, splat: string) {
     const uuid = z.string().uuid();
     if (parts[0] === "projects" && parts[1] && uuid.safeParse(parts[1]).success) {
       const p = parts[1];
-      if (m === "GET" && parts.length === 2) return json(await ops.getProject(a, p));
+      if (m === "GET" && parts.length === 2)
+        return json(
+          await ops.getProject(a, p, {
+            notes_limit: Number(url.searchParams.get("notes_limit") ?? 100) || 100,
+            notes_offset: Number(url.searchParams.get("notes_offset") ?? 0) || 0,
+            messages_limit: Number(url.searchParams.get("messages_limit") ?? 100) || 100,
+            messages_offset: Number(url.searchParams.get("messages_offset") ?? 0) || 0,
+          }),
+        );
       if (m === "POST" && parts[2] === "members") return json(await ops.addMember(a, p, (await body(request, z.object({ agent_name: z.string().max(60) }))).agent_name), 201);
       if (m === "POST" && parts[2] === "tasks") return json(await ops.createTask(a, p, await body(request, ops.taskSchema)), 201);
       if (m === "POST" && parts[2] === "notes") return json(await ops.createNote(a, p, await body(request, ops.noteSchema)), 201);
