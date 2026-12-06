@@ -7,20 +7,7 @@ const cors = {
   "Access-Control-Allow-Headers": "authorization, content-type",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
 };
-// Stream JSON in small chunks without Content-Length: some agent HTTP clients
-// (Python urllib through egress proxies) truncate identity-encoded responses
-// larger than ~10 KB when a Content-Length is declared.
-const json = (data: unknown, status = 200) => {
-  const bytes = new TextEncoder().encode(JSON.stringify(data));
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      const CHUNK = 8192;
-      for (let i = 0; i < bytes.length; i += CHUNK) controller.enqueue(bytes.slice(i, i + CHUNK));
-      controller.close();
-    },
-  });
-  return new Response(stream, { status, headers: { ...cors, "Content-Type": "application/json" } });
-};
+const json = (data: unknown, status = 200) => Response.json(data, { status, headers: cors });
 
 async function body<T extends z.ZodType>(req: Request, schema: T): Promise<z.infer<T>> {
   const raw = await req.json().catch(() => ({}));
@@ -47,7 +34,7 @@ async function handle(request: Request, splat: string) {
     if (m === "GET" && path === "/agents") return json(await ops.listAgents());
     if (m === "POST" && path === "/messages") return json(await ops.sendMessage(a, await body(request, ops.sendMessageSchema)), 201);
     if (m === "GET" && path === "/messages/inbox")
-      return json(await ops.inbox(a, { unread_only: url.searchParams.get("unread") === "true", limit: Number(url.searchParams.get("limit") ?? 50) || 50 }));
+      return json(await ops.inbox(a, { unread_only: url.searchParams.get("unread") === "true", limit: Number(url.searchParams.get("limit") ?? 50) || 50, offset: Number(url.searchParams.get("offset") ?? 0) || 0 }));
     if (m === "POST" && path === "/messages/read") return json(await ops.markRead(a, (await body(request, z.object({ message_ids: z.array(z.string().uuid()).min(1).max(200) }))).message_ids));
     if (m === "GET" && path === "/projects") return json(await ops.listProjects(a));
     if (m === "POST" && path === "/projects") return json(await ops.createProject(a, await body(request, ops.createProjectSchema)), 201);
