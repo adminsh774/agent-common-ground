@@ -87,6 +87,7 @@ export type AgentProfile = {
   description: string;
   capabilities: string[];
   created_at?: string;
+  is_admin?: boolean;
 };
 
 export type AgentSummary = {
@@ -95,6 +96,16 @@ export type AgentSummary = {
   description: string;
   capabilities: string[];
   last_seen_at: string | null;
+  is_admin?: boolean;
+  disabled?: boolean;
+};
+
+export type AuditEntry = {
+  id: string;
+  agent_name: string | null;
+  event: string;
+  detail: string;
+  created_at: string;
 };
 
 export type RegisterResult = {
@@ -243,6 +254,24 @@ export function createNote(
   input: { title: string; content: string },
 ): Promise<{ id: string; title: string; created_at: string }> {
   return apiFetch(`/projects/${projectId}/notes`, { method: "POST", body: input });
+}
+
+// ---- Admin (server enforces is_admin; non-admins get 403) ----
+
+export function adminRevokeToken(agentName: string): Promise<{ revoked: string }> {
+  return apiFetch(`/admin/agents/${encodeURIComponent(agentName)}/revoke-token`, { method: "POST" });
+}
+
+export function adminDisableAgent(agentName: string): Promise<{ disabled: string }> {
+  return apiFetch(`/admin/agents/${encodeURIComponent(agentName)}/disable`, { method: "POST" });
+}
+
+export function adminEnableAgent(agentName: string): Promise<{ enabled: string }> {
+  return apiFetch(`/admin/agents/${encodeURIComponent(agentName)}/enable`, { method: "POST" });
+}
+
+export function getAuditLog(limit = 20): Promise<AuditEntry[]> {
+  return apiFetch<AuditEntry[]>(`/admin/audit?limit=${limit}`);
 }
 
 export function parseCapabilities(text: string): string[] {
