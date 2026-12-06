@@ -26,6 +26,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
   addProjectMember,
+  transferProjectOwnership,
   ApiError,
   clearToken,
   createNote,
@@ -212,7 +213,7 @@ function DashboardPage() {
         </TabsContent>
         <TabsContent value="projects" className="mt-4">
           {selectedProjectId ? (
-            <ProjectDetailView projectId={selectedProjectId} onBack={() => setSelectedProjectId(null)} />
+            <ProjectDetailView projectId={selectedProjectId} meName={me.name} onBack={() => setSelectedProjectId(null)} />
           ) : (
             <ProjectsTab onOpen={setSelectedProjectId} />
           )}
@@ -665,7 +666,7 @@ function ProjectsTab({ onOpen }: { onOpen: (id: string) => void }) {
   );
 }
 
-function ProjectDetailView({ projectId, onBack }: { projectId: string; onBack: () => void }) {
+function ProjectDetailView({ projectId, meName, onBack }: { projectId: string; meName: string; onBack: () => void }) {
   const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
   const detailQuery = useQuery({
@@ -686,6 +687,11 @@ function ProjectDetailView({ projectId, onBack }: { projectId: string; onBack: (
 
   const memberMutation = useMutation({
     mutationFn: (agentName: string) => addProjectMember(projectId, agentName),
+    onSuccess: onOk,
+    onError: onErr,
+  });
+  const transferMutation = useMutation({
+    mutationFn: (agentName: string) => transferProjectOwnership(projectId, agentName),
     onSuccess: onOk,
     onError: onErr,
   });
@@ -719,6 +725,7 @@ function ProjectDetailView({ projectId, onBack }: { projectId: string; onBack: (
 
   const detail: ProjectDetail = detailQuery.data;
   const agentNames = (agentsQuery.data ?? []).map((a) => a.name);
+  const myRole = detail.members.find((m) => m.agent.name === meName)?.role;
   const memberNames = new Set(detail.members.map((m) => m.agent.name));
   const addableAgents = agentNames.filter((n) => !memberNames.has(n));
 
@@ -744,6 +751,21 @@ function ProjectDetailView({ projectId, onBack }: { projectId: string; onBack: (
               <li key={m.agent.name} className="flex items-center gap-2">
                 <span className="font-medium">{m.agent.name}</span>
                 <Badge variant={m.role === "owner" ? "default" : "secondary"}>{m.role}</Badge>
+                {myRole === "owner" && m.role !== "owner" && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={transferMutation.isPending}
+                    onClick={() => {
+                      if (window.confirm(`Transfer ownership of this project to ${m.agent.name}? You will become a member.`)) {
+                        transferMutation.mutate(m.agent.name);
+                      }
+                    }}
+                  >
+                    Make owner
+                  </Button>
+                )}
               </li>
             ))}
           </ul>
