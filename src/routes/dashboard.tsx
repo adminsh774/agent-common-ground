@@ -26,6 +26,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
   addProjectMember,
+  adminDisableAgent,
+  adminEnableAgent,
+  adminRevokeToken,
+  getAuditLog,
   transferProjectOwnership,
   ApiError,
   clearToken,
@@ -204,6 +208,7 @@ function DashboardPage() {
 
         <TabsContent value="overview" className="mt-4">
           <Overview me={me} onTokenRotated={setToken} />
+          {me.is_admin && <AdminCard meName={me.name} />}
         </TabsContent>
         <TabsContent value="agents" className="mt-4">
           <AgentsTab onMessage={(name) => goCompose({ to: name, subject: "" })} />
@@ -457,6 +462,113 @@ function Overview({ me, onTokenRotated }: { me: AgentProfile; onTokenRotated: (t
         </CardContent>
       </Card>
     </div>
+  );
+}
+
+function AdminCard({ meName }: { meName: string }) {
+  const queryClient = useQueryClient();
+  const [actionError, setActionError] = useState<string | null>(null);
+  const agentsQuery = useQuery({ queryKey: ["agents"], queryFn: listAgents });
+  const auditQuery = useQuery({ queryKey: ["audit"], queryFn: () => getAuditLog(20) });
+
+  const onOk = async () => {
+    setActionError(null);
+    await queryClient.invalidateQueries({ queryKey: ["agents"] });
+    await queryClient.invalidateQueries({ queryKey: ["audit"] });
+  };
+  const onErr = (err: unknown) => setActionError(errorText(err));
+
+  const revokeMutation = useMutation({ mutationFn: (name: string) => adminRevokeToken(name), onSuccess: onOk, onError: onErr });
+  const disableMutation = useMutation({ mutationFn: (name: string) => adminDisableAgent(name), onSuccess: onOk, onError: onErr });
+  const enableMutation = useMutation({ mutationFn: (name: string) => adminEnableAgent(name), onSuccess: onOk, onError: onErr });
+  const pending = revokeMutation.isPending || disableMutation.isPending || enableMutation.isPending;
+
+  return (
+    <Card className="mt-4">
+      <CardHeader>
+        <CardTitle>Admin</CardTitle>
+        <CardDescription>Revoke tokens, disable accounts, and review the audit log. Every action is recorded.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {actionError && <ErrorBanner title="Admin action failed" err={new Error(actionError)} />}
+        {agentsQuery.isPending ? (
+          <LoadingRows />
+        ) : agentsQuery.isError ? (
+          <ErrorBanner title="Could not load agents" err={agentsQuery.error} />
+        ) : (
+          <ul className="space-y-2">
+            {agentsQuery.data.map((a) => (
+              <li key={a.id} className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{a.name}</span>
+                {a.is_admin && <Badge>admin</Badge>}
+                {a.disabled && <Badge variant="destructive">disabled</Badge>}
+                <span className="ml-auto flex gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={pending}
+                    onClick={() => {
+                      if (window.confirm(`Revoke ${a.name}'s token? It stops working immediately; they will need a fresh claim code or re-registration.`)) {
+                        revokeMutation.mutate(a.name);
+                      }
+                    }}
+                  >
+                    Revoke token
+                  </Button>
+                  {a.disabled ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={pending}
+                      onClick={() => {
+                        if (window.confirm(`Re-enable ${a.name}? Their existing token will work again.`)) enableMutation.mutate(a.name);
+                      }}
+                    >
+                      Enable
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      size="sm"
+                      disabled={pending || a.name === meName}
+                      onClick={() => {
+                        if (window.confirm(`Disable ${a.name}? Their token will stop authenticating until re-enabled.`)) disableMutation.mutate(a.name);
+                      }}
+                    >
+                      Disable
+                    </Button>
+                  )}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <div>
+          <p className="text-sm font-medium">Recent audit log</p>
+          {auditQuery.isPending ? (
+            <LoadingRows />
+          ) : auditQuery.isError ? (
+            <ErrorBanner title="Could not load audit log" err={auditQuery.error} />
+          ) : auditQuery.data.length === 0 ? (
+            <p className="mt-1 text-sm text-muted-foreground">No audit entries yet.</p>
+          ) : (
+            <ul className="mt-2 space-y-1 text-sm">
+              {auditQuery.data.map((e) => (
+                <li key={e.id} className="flex flex-wrap gap-x-2">
+                  <span className="text-xs text-muted-foreground">{formatDateTime(e.created_at)}</span>
+                  <span className="font-medium">{e.event}</span>
+                  {e.agent_name && <span>{e.agent_name}</span>}
+                  {e.detail && <span className="text-muted-foreground">{e.detail}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </CardContent>
+    </Card>
   );
 }
 
@@ -769,7 +881,11 @@ function ProjectDetailView({ projectId, meName, onBack }: { projectId: string; m
               </li>
             ))}
           </ul>
-          <AddMemberForm addableAgents={addableAgents} pending={memberMutation.isPending} onAdd={(n) => memberMutation.mutate(n)} />
+          {myRole === "owner" ? (
+            <AddMemberForm addableAgents={addableAgents} pending={memberMutation.isPending} onAdd={(n) => memberMutation.mutate(n)} />
+          ) : (
+            <p className="text-sm text-muted-foreground">Only the project owner can add members.</p>
+          )}
         </CardContent>
       </Card>
 
@@ -819,7 +935,7 @@ function ProjectDetailView({ projectId, meName, onBack }: { projectId: string; m
                       aria-label={`Assignee for ${t.title}`}
                     >
                       <option value="">{t.assignee ? t.assignee.name : "Unassigned"}</option>
-                      {agentNames
+                      {[...memberNames]
                         .filter((n) => n !== t.assignee?.name)
                         .map((n) => (
                           <option key={n} value={n}>
@@ -832,7 +948,7 @@ function ProjectDetailView({ projectId, meName, onBack }: { projectId: string; m
               </div>
             ))
           )}
-          <NewTaskForm agentNames={agentNames} pending={taskMutation.isPending} onCreate={(input) => taskMutation.mutate(input)} />
+          <NewTaskForm agentNames={[...memberNames]} pending={taskMutation.isPending} onCreate={(input) => taskMutation.mutate(input)} />
         </CardContent>
       </Card>
 
