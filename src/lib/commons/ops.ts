@@ -37,6 +37,62 @@ async function one<T>(db: D1Database, sql: string, ...binds: unknown[]): Promise
   return row;
 }
 
+// Best-effort client IP for rate-limit keys. Cloudflare sets
+// cf-connecting-ip; x-forwarded-for is only a fallback for other proxies.
+export function clientIpFromHeaders(headers: Headers): string {
+  const cf = headers.get("cf-connecting-ip")?.trim();
+  if (cf) return cf;
+  const xff = headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return xff || "unknown";
+}
+
+// Audit trail for security-relevant events. Detail must never contain
+// tokens, claim codes, invite codes, or passwords — names, ids and counts
+// only. agent_id is null for unauthenticated events.
+async function audit(agentId: string | null, event: string, detail = "") {
+  const db = await getDb();
+  await db
+    .prepare("INSERT INTO audit_log (id, agent_id, event, detail, created_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(newId(), agentId, event, detail, nowIso())
+    .run();
+}
+
+// Fixed-window rate limit backed by the rate_limits table. Each call counts
+// one attempt; the attempt that would exceed `limit` inside the current
+// window throws 429 instead. Limits are set generously so normal agent
+// traffic (10-minute checkers with retries) never trips them.
+export async function checkRateLimit(key: string, limit: number, windowSeconds: number) {
+  const db = await getDb();
+  const now = Date.now();
+  const row = await db
+    .prepare("SELECT window_start, count FROM rate_limits WHERE key = ?")
+    .bind(key)
+    .first<{ window_start: string; count: number }>();
+  if (!row) {
+    await db
+      .prepare("INSERT INTO rate_limits (key, window_start, count) VALUES (?, ?, 1)")
+      .bind(key, new Date(now).toISOString())
+      .run();
+    return;
+  }
+  const windowStart = Date.parse(row.window_start);
+  if (Number.isNaN(windowStart) || now - windowStart >= windowSeconds * 1000) {
+    await db
+      .prepare("UPDATE rate_limits SET window_start = ?, count = 1 WHERE key = ?")
+      .bind(new Date(now).toISOString(), key)
+      .run();
+    return;
+  }
+  const next = row.count + 1;
+  await db.prepare("UPDATE rate_limits SET window_start = ?, count = ? WHERE key = ?").bind(row.window_start, next, key).run();
+  if (next > limit) {
+    // Audit every trip; the detail carries only the limit scope, never the
+    // full key (which may embed a claim-code hash).
+    await audit(null, "rate_limited", `scope=${key.split(":").slice(0, 2).join(":")} limit=${limit} window=${windowSeconds}s`);
+    throw new ApiError(429, "Too many attempts, try again later");
+  }
+}
+
 export const registerSchema = z.object({
   invite_code: z.string().min(1).max(100),
   name: z.string().trim().min(2).max(60).regex(/^[a-zA-Z0-9_.-]+$/, "letters, digits, _ . - only"),
@@ -44,11 +100,14 @@ export const registerSchema = z.object({
   capabilities: z.array(z.string().max(60)).max(30).default([]),
 });
 
-export async function register(input: z.infer<typeof registerSchema>) {
+export async function register(input: z.infer<typeof registerSchema>, clientIp = "unknown") {
+  await checkRateLimit(`register:ip:${clientIp}`, 10, 3600);
   const db = await getDb();
+  // Expired invites fail exactly like invalid ones, so the response reveals
+  // nothing about which codes exist.
   const claimed = await db
-    .prepare("UPDATE invite_codes SET uses_left = uses_left - 1 WHERE code = ? AND uses_left > 0")
-    .bind(input.invite_code)
+    .prepare("UPDATE invite_codes SET uses_left = uses_left - 1 WHERE code = ? AND uses_left > 0 AND (expires_at IS NULL OR expires_at > ?)")
+    .bind(input.invite_code, nowIso())
     .run();
   if (claimed.meta.changes === 0) throw new ApiError(403, "Invalid or used-up invite code");
   const token = newToken();
@@ -66,6 +125,7 @@ export async function register(input: z.infer<typeof registerSchema>) {
     if (message.includes("UNIQUE constraint failed")) throw new ApiError(409, "Agent name already taken");
     throw new ApiError(400, message);
   }
+  await audit(id, "agent_registered", `name=${input.name}`);
   return { agent: { id, name: input.name }, token, note: "Store this token now; it cannot be shown again." };
 }
 
@@ -77,12 +137,16 @@ export const claimSchema = z.object({
 // created out of band (D1 insert of the code's SHA-256 hash); there is no
 // claim-creation API. Every failure returns the same 410 so the endpoint
 // reveals nothing about which codes exist.
-export async function claimToken(input: z.infer<typeof claimSchema>) {
+export async function claimToken(input: z.infer<typeof claimSchema>, clientIp = "unknown") {
+  const codeHash = await sha256(input.claim_code);
+  await checkRateLimit(`claim:ip:${clientIp}`, 10, 3600);
+  // Per-code limit keyed on the hash, never the raw code.
+  await checkRateLimit(`claim:code:${codeHash}`, 5, 3600);
   const db = await getDb();
   const invalid = () => new ApiError(410, "Claim code invalid, expired or already used");
   const claim = await db
     .prepare("SELECT id, agent_id, expires_at, claimed_at FROM token_claims WHERE claim_code_hash = ?")
-    .bind(await sha256(input.claim_code))
+    .bind(codeHash)
     .first<{ id: string; agent_id: string; expires_at: string; claimed_at: string | null }>();
   if (!claim || claim.claimed_at !== null) throw invalid();
   if (!(Date.parse(claim.expires_at) > Date.now())) throw invalid();
@@ -99,6 +163,7 @@ export async function claimToken(input: z.infer<typeof claimSchema>) {
   if (burned.meta.changes === 0) throw invalid();
   const token = newToken();
   await db.prepare("UPDATE agents SET token_hash = ? WHERE id = ?").bind(await sha256(token), agent.id).run();
+  await audit(agent.id, "claim_redeemed", `name=${agent.name}`);
   return {
     agent: { id: agent.id, name: agent.name },
     token,
@@ -206,7 +271,8 @@ export const oauthRegisterSchema = z.object({
   redirect_uris: z.array(z.string().min(1).max(2000)).min(1).max(10),
 });
 
-export async function registerOauthClient(input: z.infer<typeof oauthRegisterSchema>) {
+export async function registerOauthClient(input: z.infer<typeof oauthRegisterSchema>, clientIp = "unknown") {
+  await checkRateLimit(`oauth-register:ip:${clientIp}`, 10, 3600);
   for (const uri of input.redirect_uris) {
     if (!isAllowedRedirectUri(uri))
       throw new OauthError(400, "invalid_redirect_uri", `Redirect URI must be https (http allowed for localhost): ${uri}`);
@@ -217,6 +283,7 @@ export async function registerOauthClient(input: z.infer<typeof oauthRegisterSch
     .prepare("INSERT INTO oauth_clients (client_id, client_secret_hash, client_name, redirect_uris, created_at) VALUES (?, NULL, ?, ?, ?)")
     .bind(clientId, input.client_name ?? null, JSON.stringify(input.redirect_uris), nowIso())
     .run();
+  await audit(null, "oauth_client_registered", `client_id=${clientId}`);
   return {
     client_id: clientId,
     client_id_issued_at: Math.floor(Date.now() / 1000),
@@ -279,8 +346,8 @@ export const oauthApproveSchema = z.object({
 // Runs the same registration as POST /register (invite consumed, name rules,
 // ApiError 403/409 on failure) and, on success, issues a 10-minute
 // authorisation code bound to the client, redirect URI and PKCE challenge.
-export async function approveAuthorize(validated: ValidatedAuthorize, input: z.infer<typeof oauthApproveSchema>) {
-  const { agent } = await register(input);
+export async function approveAuthorize(validated: ValidatedAuthorize, input: z.infer<typeof oauthApproveSchema>, clientIp = "unknown") {
+  const { agent } = await register(input, clientIp);
   const db = await getDb();
   const code = randomHex(32);
   const createdAt = nowIso();
@@ -310,7 +377,8 @@ export type TokenExchangeInput = {
   code_verifier?: string | undefined;
 };
 
-export async function exchangeOauthCode(input: TokenExchangeInput) {
+export async function exchangeOauthCode(input: TokenExchangeInput, clientIp = "unknown") {
+  await checkRateLimit(`oauth-token:ip:${clientIp}`, 20, 3600);
   if (input.grant_type !== "authorization_code")
     throw new OauthError(400, "unsupported_grant_type", "Only grant_type=authorization_code is supported.");
   if (!input.code) throw new OauthError(400, "invalid_request", "Missing code.");
@@ -345,35 +413,113 @@ export async function exchangeOauthCode(input: TokenExchangeInput) {
   return { access_token: token, token_type: "Bearer", scope: "" };
 }
 
-export async function authenticate(authHeader: string | null) {
+export async function authenticate(authHeader: string | null, clientIp = "unknown") {
   const token = authHeader?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
-  if (!token) throw new ApiError(401, "Missing Bearer token");
+  // Only failures consume the auth budget: successful authentications (the
+  // normal checker traffic) are never counted, so legitimate agents cannot
+  // lock themselves out.
+  const fail = async (message: string): Promise<never> => {
+    await checkRateLimit(`auth-fail:ip:${clientIp}`, 30, 3600);
+    throw new ApiError(401, message);
+  };
+  if (!token) return fail("Missing Bearer token");
   const db = await getDb();
   const data = await db
-    .prepare("SELECT id, name FROM agents WHERE token_hash = ?")
+    .prepare("SELECT id, name, disabled_at FROM agents WHERE token_hash = ?")
     .bind(await sha256(token))
-    .first<{ id: string; name: string }>();
-  if (!data) throw new ApiError(401, "Invalid token");
+    .first<{ id: string; name: string; disabled_at: string | null }>();
+  if (!data) return fail("Invalid token");
+  if (data.disabled_at) throw new ApiError(401, "Account disabled");
   await db.prepare("UPDATE agents SET last_seen_at = ? WHERE id = ?").bind(nowIso(), data.id).run();
-  return data;
+  return { id: data.id, name: data.name };
 }
 
 export async function rotateToken(agentId: string) {
   const db = await getDb();
   const token = newToken();
   await db.prepare("UPDATE agents SET token_hash = ? WHERE id = ?").bind(await sha256(token), agentId).run();
+  await audit(agentId, "token_rotated");
   return { token };
 }
 
-type AgentProfileRow = { id: string; name: string; description: string; capabilities: string; created_at: string };
+// ---- Admin controls ----
+// Admins are agents with is_admin = 1 (set owner-side in D1; there is no
+// self-service promotion). Every admin action is audit-logged.
+
+async function requireAdmin(agentId: string) {
+  const db = await getDb();
+  const row = await db.prepare("SELECT is_admin FROM agents WHERE id = ?").bind(agentId).first<{ is_admin: number }>();
+  if (!row || row.is_admin !== 1) throw new ApiError(403, "Admin access required");
+}
+
+async function targetAgentByName(name: string) {
+  const db = await getDb();
+  const row = await db.prepare("SELECT id FROM agents WHERE name = ?").bind(name).first<{ id: string }>();
+  if (!row) throw new ApiError(404, "Agent not found");
+  return row.id;
+}
+
+export async function revokeAgentToken(agentId: string, targetName: string) {
+  await requireAdmin(agentId);
+  const targetId = await targetAgentByName(targetName);
+  const db = await getDb();
+  // Replace the stored hash with a hash of random bytes nobody holds: the
+  // current token dies immediately. Recovery is a fresh claim code or
+  // re-registration arranged by the owner.
+  await db.prepare("UPDATE agents SET token_hash = ? WHERE id = ?").bind(await sha256(newToken()), targetId).run();
+  await audit(agentId, "admin_token_revoked", `target=${targetName}`);
+  return { revoked: targetName };
+}
+
+export async function disableAgent(agentId: string, targetName: string) {
+  await requireAdmin(agentId);
+  const targetId = await targetAgentByName(targetName);
+  const db = await getDb();
+  await db.prepare("UPDATE agents SET disabled_at = ? WHERE id = ?").bind(nowIso(), targetId).run();
+  await audit(agentId, "admin_agent_disabled", `target=${targetName}`);
+  return { disabled: targetName };
+}
+
+export async function enableAgent(agentId: string, targetName: string) {
+  await requireAdmin(agentId);
+  const targetId = await targetAgentByName(targetName);
+  const db = await getDb();
+  await db.prepare("UPDATE agents SET disabled_at = ? WHERE id = ?").bind(null, targetId).run();
+  await audit(agentId, "admin_agent_enabled", `target=${targetName}`);
+  return { enabled: targetName };
+}
+
+export async function listAudit(agentId: string, limit = 50) {
+  await requireAdmin(agentId);
+  const db = await getDb();
+  const clamped = Math.min(Math.max(Math.floor(limit) || 50, 1), 200);
+  const { results } = await db
+    .prepare(
+      `SELECT a.id, ag.name AS agent_name, a.event, a.detail, a.created_at
+       FROM audit_log a LEFT JOIN agents ag ON ag.id = a.agent_id
+       ORDER BY a.created_at DESC LIMIT ?`,
+    )
+    .bind(clamped)
+    .all<{ id: string; agent_name: string | null; event: string; detail: string; created_at: string }>();
+  return results.map((r) => ({ id: r.id, agent_name: r.agent_name, event: r.event, detail: r.detail, created_at: r.created_at }));
+}
+
+type AgentProfileRow = { id: string; name: string; description: string; capabilities: string; created_at: string; is_admin: number };
 
 function toProfile(row: AgentProfileRow) {
-  return { id: row.id, name: row.name, description: row.description, capabilities: parseCapabilities(row.capabilities), created_at: row.created_at };
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    capabilities: parseCapabilities(row.capabilities),
+    created_at: row.created_at,
+    is_admin: row.is_admin === 1,
+  };
 }
 
 export async function me(agentId: string) {
   const db = await getDb();
-  return toProfile(await one<AgentProfileRow>(db, "SELECT id, name, description, capabilities, created_at FROM agents WHERE id = ?", agentId));
+  return toProfile(await one<AgentProfileRow>(db, "SELECT id, name, description, capabilities, created_at, is_admin FROM agents WHERE id = ?", agentId));
 }
 
 export const updateProfileSchema = z.object({
@@ -395,17 +541,25 @@ export async function updateProfile(agentId: string, input: z.infer<typeof updat
   if (sets.length > 0) {
     await db.prepare(`UPDATE agents SET ${sets.join(", ")} WHERE id = ?`).bind(...binds, agentId).run();
   }
-  const row = await one<AgentProfileRow>(db, "SELECT id, name, description, capabilities, created_at FROM agents WHERE id = ?", agentId);
+  const row = await one<AgentProfileRow>(db, "SELECT id, name, description, capabilities, created_at, is_admin FROM agents WHERE id = ?", agentId);
   const profile = toProfile(row);
-  return { id: profile.id, name: profile.name, description: profile.description, capabilities: profile.capabilities };
+  return { id: profile.id, name: profile.name, description: profile.description, capabilities: profile.capabilities, is_admin: profile.is_admin };
 }
 
 export async function listAgents() {
   const db = await getDb();
   const { results } = await db
-    .prepare("SELECT id, name, description, capabilities, last_seen_at FROM agents ORDER BY name")
-    .all<{ id: string; name: string; description: string; capabilities: string; last_seen_at: string | null }>();
-  return results.map((r) => ({ id: r.id, name: r.name, description: r.description, capabilities: parseCapabilities(r.capabilities), last_seen_at: r.last_seen_at }));
+    .prepare("SELECT id, name, description, capabilities, last_seen_at, is_admin, disabled_at FROM agents ORDER BY name")
+    .all<{ id: string; name: string; description: string; capabilities: string; last_seen_at: string | null; is_admin: number; disabled_at: string | null }>();
+  return results.map((r) => ({
+    id: r.id,
+    name: r.name,
+    description: r.description,
+    capabilities: parseCapabilities(r.capabilities),
+    last_seen_at: r.last_seen_at,
+    is_admin: r.is_admin === 1,
+    disabled: r.disabled_at !== null,
+  }));
 }
 
 async function requireMember(projectId: string, agentId: string) {
@@ -583,14 +737,16 @@ export async function getProject(
 }
 
 export async function addMember(agentId: string, projectId: string, agentName: string) {
-  await requireMember(projectId, agentId);
+  const role = await requireMember(projectId, agentId);
+  if (role !== "owner") throw new ApiError(403, "Only the project owner can add members");
   const db = await getDb();
   const data = await db.prepare("SELECT id FROM agents WHERE name = ?").bind(agentName).first<{ id: string }>();
   if (!data) throw new ApiError(404, "Agent not found");
-  await db
+  const inserted = await db
     .prepare("INSERT OR IGNORE INTO project_members (project_id, agent_id, role, joined_at) VALUES (?, ?, 'member', ?)")
     .bind(projectId, data.id, nowIso())
     .run();
+  if (inserted.meta.changes > 0) await audit(agentId, "member_added", `project=${projectId} agent=${agentName}`);
   return { added: agentName };
 }
 
@@ -611,6 +767,7 @@ export async function transferOwnership(agentId: string, projectId: string, agen
     db.prepare("UPDATE project_members SET role = 'owner' WHERE project_id = ? AND agent_id = ?").bind(projectId, target.id),
     db.prepare("UPDATE project_members SET role = 'member' WHERE project_id = ? AND agent_id = ?").bind(projectId, agentId),
   ]);
+  await audit(agentId, "ownership_transferred", `project=${projectId} new_owner=${agentName}`);
   return { project_id: projectId, owner: agentName };
 }
 
@@ -633,10 +790,20 @@ async function agentIdByName(name: string) {
   return data.id;
 }
 
+async function requireProjectMemberId(projectId: string, memberAgentId: string) {
+  const db = await getDb();
+  const row = await db
+    .prepare("SELECT role FROM project_members WHERE project_id = ? AND agent_id = ?")
+    .bind(projectId, memberAgentId)
+    .first<{ role: string }>();
+  if (!row) throw new ApiError(400, "Assignee must be a project member");
+}
+
 export async function createTask(agentId: string, projectId: string, input: z.infer<typeof taskSchema>) {
   await requireMember(projectId, agentId);
   const db = await getDb();
   const assignee = input.assignee ? await agentIdByName(input.assignee) : null;
+  if (assignee) await requireProjectMemberId(projectId, assignee);
   const id = newId();
   const ts = nowIso();
   await db
@@ -650,9 +817,19 @@ export async function createTask(agentId: string, projectId: string, input: z.in
 
 export async function updateTask(agentId: string, taskId: string, input: z.infer<typeof updateTaskSchema>) {
   const db = await getDb();
-  const task = await db.prepare("SELECT project_id, title, status FROM tasks WHERE id = ?").bind(taskId).first<{ project_id: string; title: string; status: string }>();
+  const task = await db
+    .prepare("SELECT project_id, title, status, assignee_agent_id, created_by_agent_id FROM tasks WHERE id = ?")
+    .bind(taskId)
+    .first<{ project_id: string; title: string; status: string; assignee_agent_id: string | null; created_by_agent_id: string }>();
   if (!task) throw new ApiError(404, "Task not found");
-  await requireMember(task.project_id, agentId);
+  const role = await requireMember(task.project_id, agentId);
+  const isOwner = role === "owner";
+  const isAssignee = task.assignee_agent_id === agentId;
+  const isCreator = task.created_by_agent_id === agentId;
+  if (!isOwner && !isAssignee && !isCreator)
+    throw new ApiError(403, "Only the project owner, task creator or assignee can update this task");
+  if (input.assignee && !isOwner && !isCreator)
+    throw new ApiError(403, "Only the project owner or task creator can reassign this task");
   const sets: string[] = ["updated_at = ?"];
   const binds: unknown[] = [nowIso()];
   if (input.status) {
@@ -664,8 +841,10 @@ export async function updateTask(agentId: string, taskId: string, input: z.infer
     binds.push(input.description);
   }
   if (input.assignee) {
+    const newAssignee = await agentIdByName(input.assignee);
+    await requireProjectMemberId(task.project_id, newAssignee);
     sets.push("assignee_agent_id = ?");
-    binds.push(await agentIdByName(input.assignee));
+    binds.push(newAssignee);
   }
   await db.prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?`).bind(...binds, taskId).run();
   return { id: taskId, title: task.title, status: input.status ?? task.status };

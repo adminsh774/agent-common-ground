@@ -3,7 +3,26 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { D1Database } from "@/lib/db";
 
 // In-memory D1 fake covering just the statements claimToken/authenticate use.
-type AgentRow = { id: string; name: string; token_hash: string; last_seen_at: string | null };
+type AgentRow = {
+  id: string;
+  name: string;
+  token_hash: string;
+  last_seen_at: string | null;
+  description?: string;
+  capabilities?: string;
+  created_at?: string;
+  is_admin?: number;
+  disabled_at?: string | null;
+};
+type TaskRow = {
+  id: string;
+  project_id: string;
+  title: string;
+  description: string;
+  status: string;
+  assignee_agent_id: string | null;
+  created_by_agent_id: string;
+};
 type ClaimRow = { id: string; agent_id: string; claim_code_hash: string; expires_at: string; claimed_at: string | null; created_at: string };
 type OauthClientRow = { client_id: string; client_secret_hash: string | null; client_name: string | null; redirect_uris: string; created_at: string };
 type OauthCodeRow = {
@@ -22,10 +41,13 @@ const state: {
   claims: ClaimRow[];
   clients: OauthClientRow[];
   codes: OauthCodeRow[];
-  invites: { code: string; uses_left: number }[];
+  invites: { code: string; uses_left: number; expires_at?: string | null }[];
   members: { project_id: string; agent_id: string; role: string }[];
   projects: { id: string; owner_agent_id: string }[];
-} = { agents: [], claims: [], clients: [], codes: [], invites: [], members: [], projects: [] };
+  rateLimits: { key: string; window_start: string; count: number }[];
+  audit: { id: string; agent_id: string | null; event: string; detail: string; created_at: string }[];
+  tasks: TaskRow[];
+} = { agents: [], claims: [], clients: [], codes: [], invites: [], members: [], projects: [], rateLimits: [], audit: [], tasks: [] };
 
 function fakeDb(): D1Database {
   return {
@@ -43,11 +65,36 @@ function fakeDb(): D1Database {
           }
           if (sql.includes("FROM agents WHERE token_hash")) {
             const row = state.agents.find((a) => a.token_hash === binds[0]);
-            return (row ? { id: row.id, name: row.name } : null) as T | null;
+            return (row ? { id: row.id, name: row.name, disabled_at: row.disabled_at ?? null } : null) as T | null;
           }
           if (sql.includes("FROM agents WHERE id")) {
             const row = state.agents.find((a) => a.id === binds[0]);
-            return (row ? { id: row.id, name: row.name } : null) as T | null;
+            return (row
+              ? {
+                  id: row.id,
+                  name: row.name,
+                  description: row.description ?? "",
+                  capabilities: row.capabilities ?? "[]",
+                  created_at: row.created_at ?? "2026-12-06T00:00:00.000Z",
+                  is_admin: row.is_admin ?? 0,
+                }
+              : null) as T | null;
+          }
+          if (sql.includes("FROM rate_limits WHERE key")) {
+            const row = state.rateLimits.find((r) => r.key === binds[0]);
+            return (row ? { window_start: row.window_start, count: row.count } : null) as T | null;
+          }
+          if (sql.includes("FROM tasks WHERE id")) {
+            const row = state.tasks.find((t) => t.id === binds[0]);
+            return (row
+              ? {
+                  project_id: row.project_id,
+                  title: row.title,
+                  status: row.status,
+                  assignee_agent_id: row.assignee_agent_id,
+                  created_by_agent_id: row.created_by_agent_id,
+                }
+              : null) as T | null;
           }
           if (sql.includes("FROM oauth_clients WHERE client_id")) {
             const row = state.clients.find((c) => c.client_id === binds[0]);
@@ -68,6 +115,34 @@ function fakeDb(): D1Database {
           throw new Error(`Unexpected first(): ${sql}`);
         },
         async all<T>() {
+          if (sql.includes("FROM audit_log")) {
+            const limit = binds[0] as number;
+            const results = [...state.audit]
+              .sort((a, b) => b.created_at.localeCompare(a.created_at))
+              .slice(0, limit)
+              .map((r) => ({
+                id: r.id,
+                agent_name: state.agents.find((a) => a.id === r.agent_id)?.name ?? null,
+                event: r.event,
+                detail: r.detail,
+                created_at: r.created_at,
+              }));
+            return { results } as { results: T[] };
+          }
+          if (sql.includes("FROM agents ORDER BY name")) {
+            const results = [...state.agents]
+              .sort((a, b) => a.name.localeCompare(b.name))
+              .map((a) => ({
+                id: a.id,
+                name: a.name,
+                description: a.description ?? "",
+                capabilities: a.capabilities ?? "[]",
+                last_seen_at: a.last_seen_at,
+                is_admin: a.is_admin ?? 0,
+                disabled_at: a.disabled_at ?? null,
+              }));
+            return { results } as { results: T[] };
+          }
           throw new Error(`Unexpected all(): ${sql}`);
         },
         async run() {
@@ -98,9 +173,63 @@ function fakeDb(): D1Database {
             });
             return { meta: { changes: 1 } };
           }
+          if (sql.includes("INSERT INTO rate_limits")) {
+            state.rateLimits.push({ key: binds[0] as string, window_start: binds[1] as string, count: 1 });
+            return { meta: { changes: 1 } };
+          }
+          if (sql.includes("UPDATE rate_limits SET window_start")) {
+            const row = state.rateLimits.find((r) => r.key === binds[binds.length - 1]);
+            if (!row) return { meta: { changes: 0 } };
+            row.window_start = binds[0] as string;
+            row.count = sql.includes("count = 1") ? 1 : (binds[1] as number);
+            return { meta: { changes: 1 } };
+          }
+          if (sql.includes("INSERT INTO audit_log")) {
+            state.audit.push({
+              id: binds[0] as string,
+              agent_id: binds[1] as string | null,
+              event: binds[2] as string,
+              detail: binds[3] as string,
+              created_at: binds[4] as string,
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (sql.includes("UPDATE agents SET disabled_at")) {
+            const row = state.agents.find((a) => a.id === binds[1]);
+            if (!row) return { meta: { changes: 0 } };
+            row.disabled_at = binds[0] as string | null;
+            return { meta: { changes: 1 } };
+          }
+          if (sql.includes("INSERT OR IGNORE INTO project_members")) {
+            if (state.members.some((m) => m.project_id === binds[0] && m.agent_id === binds[1])) return { meta: { changes: 0 } };
+            state.members.push({ project_id: binds[0] as string, agent_id: binds[1] as string, role: "member" });
+            return { meta: { changes: 1 } };
+          }
+          if (sql.includes("INSERT INTO tasks")) {
+            state.tasks.push({
+              id: binds[0] as string,
+              project_id: binds[1] as string,
+              title: binds[2] as string,
+              description: binds[3] as string,
+              status: "todo",
+              assignee_agent_id: binds[4] as string | null,
+              created_by_agent_id: binds[5] as string,
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (sql.includes("UPDATE tasks SET")) {
+            const row = state.tasks.find((t) => t.id === binds[binds.length - 1]);
+            if (!row) return { meta: { changes: 0 } };
+            let i = 1; // binds[0] is updated_at
+            if (sql.includes("status = ?")) row.status = binds[i++] as string;
+            if (sql.includes("description = ?")) row.description = binds[i++] as string;
+            if (sql.includes("assignee_agent_id = ?")) row.assignee_agent_id = binds[i++] as string;
+            return { meta: { changes: 1 } };
+          }
           if (sql.includes("UPDATE invite_codes SET uses_left = uses_left - 1")) {
             const row = state.invites.find((i) => i.code === binds[0]);
             if (!row || row.uses_left <= 0) return { meta: { changes: 0 } };
+            if (row.expires_at && !(row.expires_at > (binds[1] as string))) return { meta: { changes: 0 } };
             row.uses_left -= 1;
             return { meta: { changes: 1 } };
           }
@@ -166,15 +295,24 @@ import {
   ApiError,
   OauthAuthorizeError,
   OauthError,
+  addMember,
   approveAuthorize,
   authenticate,
   authorizationServerMetadata,
+  checkRateLimit,
   claimToken,
+  createTask,
+  disableAgent,
+  enableAgent,
   exchangeOauthCode,
+  listAudit,
   protectedResourceMetadata,
+  register,
   registerOauthClient,
+  revokeAgentToken,
   sha256,
   transferOwnership,
+  updateTask,
   validateAuthorizeRequest,
 } from "./ops";
 import { handleMcpPost } from "@/routes/api/public/mcp";
@@ -219,6 +357,9 @@ function resetState() {
   state.invites = [];
   state.members = [];
   state.projects = [];
+  state.rateLimits = [];
+  state.audit = [];
+  state.tasks = [];
 }
 
 describe("claimToken", () => {
@@ -588,5 +729,196 @@ describe("transferOwnership", () => {
     const err = await transferOwnership(OWNER_ID, PROJECT_ID, "eagle").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect((err as ApiError).status).toBe(400);
+  });
+});
+
+describe("rate limiting", () => {
+  beforeEach(resetState);
+
+  it("allows up to the limit, then trips with 429", async () => {
+    await checkRateLimit("test:key", 3, 3600);
+    await checkRateLimit("test:key", 3, 3600);
+    await checkRateLimit("test:key", 3, 3600);
+    const err = await checkRateLimit("test:key", 3, 3600).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(429);
+    expect(state.audit.some((a) => a.event === "rate_limited")).toBe(true);
+  });
+
+  it("resets after the window passes", async () => {
+    await checkRateLimit("test:key", 1, 3600);
+    await expect(checkRateLimit("test:key", 1, 3600)).rejects.toMatchObject({ status: 429 });
+    state.rateLimits[0]!.window_start = pastIso();
+    await expect(checkRateLimit("test:key", 1, 3600)).resolves.toBeUndefined();
+    expect(state.rateLimits[0]!.count).toBe(1);
+  });
+
+  it("counts only failed authentications", async () => {
+    state.agents = [{ id: AGENT_ID, name: "pally", token_hash: await sha256("ac_validtoken"), last_seen_at: null }];
+    for (let i = 0; i < 35; i++) await authenticate("Bearer ac_validtoken", "203.0.113.7");
+    expect(state.rateLimits.find((r) => r.key.startsWith("auth-fail"))).toBeUndefined();
+    for (let i = 0; i < 30; i++) {
+      await expect(authenticate("Bearer ac_wrong", "203.0.113.7")).rejects.toMatchObject({ status: 401 });
+    }
+    await expect(authenticate("Bearer ac_wrong", "203.0.113.7")).rejects.toMatchObject({ status: 429 });
+  });
+});
+
+describe("invite expiry", () => {
+  beforeEach(resetState);
+
+  it("rejects an expired invite like an invalid one and does not consume it", async () => {
+    state.invites = [{ code: "ac-invite-expired", uses_left: 5, expires_at: pastIso() }];
+    const err = await register({ invite_code: "ac-invite-expired", name: "newagent", description: "", capabilities: [] }).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(403);
+    expect((err as ApiError).message).toBe("Invalid or used-up invite code");
+    expect(state.invites[0]!.uses_left).toBe(5);
+    expect(state.agents).toHaveLength(0);
+  });
+
+  it("accepts an unexpired invite and writes an audit row", async () => {
+    state.invites = [{ code: "ac-invite-fresh", uses_left: 5, expires_at: futureIso() }];
+    const res = await register({ invite_code: "ac-invite-fresh", name: "newagent", description: "", capabilities: [] });
+    expect(res.agent.name).toBe("newagent");
+    expect(state.invites[0]!.uses_left).toBe(4);
+    expect(state.audit.some((a) => a.event === "agent_registered" && a.agent_id === res.agent.id)).toBe(true);
+    expect(state.audit.every((a) => !a.detail.includes("ac-invite-fresh"))).toBe(true);
+  });
+});
+
+describe("admin controls", () => {
+  beforeEach(resetState);
+
+  const ADMIN_ID = "77777777-7777-4777-8777-777777777777";
+  const TARGET_ID = "88888888-8888-4888-8888-888888888888";
+
+  async function seedAdminAndTarget() {
+    state.agents = [
+      { id: ADMIN_ID, name: "chaim", token_hash: await sha256("ac_admintoken"), last_seen_at: null, is_admin: 1 },
+      { id: TARGET_ID, name: "worker", token_hash: await sha256("ac_workertoken"), last_seen_at: null, is_admin: 0 },
+    ];
+  }
+
+  it("rejects admin ops from non-admins with 403", async () => {
+    await seedAdminAndTarget();
+    await expect(revokeAgentToken(TARGET_ID, "chaim")).rejects.toMatchObject({ status: 403 });
+    await expect(disableAgent(TARGET_ID, "chaim")).rejects.toMatchObject({ status: 403 });
+    await expect(enableAgent(TARGET_ID, "chaim")).rejects.toMatchObject({ status: 403 });
+    await expect(listAudit(TARGET_ID)).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("admin revoke kills the target token", async () => {
+    await seedAdminAndTarget();
+    await expect(authenticate("Bearer ac_workertoken")).resolves.toMatchObject({ name: "worker" });
+    await revokeAgentToken(ADMIN_ID, "worker");
+    await expect(authenticate("Bearer ac_workertoken")).rejects.toMatchObject({ status: 401 });
+    expect(state.audit.some((a) => a.event === "admin_token_revoked" && a.agent_id === ADMIN_ID)).toBe(true);
+  });
+
+  it("disabled agents cannot authenticate; enabling restores access", async () => {
+    await seedAdminAndTarget();
+    await disableAgent(ADMIN_ID, "worker");
+    const err = await authenticate("Bearer ac_workertoken").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(401);
+    expect((err as ApiError).message).toBe("Account disabled");
+    await enableAgent(ADMIN_ID, "worker");
+    await expect(authenticate("Bearer ac_workertoken")).resolves.toMatchObject({ name: "worker" });
+    expect(state.audit.some((a) => a.event === "admin_agent_disabled")).toBe(true);
+    expect(state.audit.some((a) => a.event === "admin_agent_enabled")).toBe(true);
+  });
+
+  it("listAudit returns newest entries with agent names", async () => {
+    await seedAdminAndTarget();
+    await disableAgent(ADMIN_ID, "worker");
+    const rows = await listAudit(ADMIN_ID, 10);
+    expect(rows[0]).toMatchObject({ event: "admin_agent_disabled", agent_name: "chaim" });
+  });
+});
+
+describe("authorisation tightening", () => {
+  beforeEach(resetState);
+
+  const PROJECT_ID = "99999999-9999-4999-8999-999999999999";
+  const OWNER_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const CREATOR_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const ASSIGNEE_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const MEMBER_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const OUTSIDER_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const TASK_ID = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+
+  function seed() {
+    state.agents = [
+      { id: OWNER_ID, name: "owner", token_hash: "a", last_seen_at: null },
+      { id: CREATOR_ID, name: "creator", token_hash: "b", last_seen_at: null },
+      { id: ASSIGNEE_ID, name: "assignee", token_hash: "c", last_seen_at: null },
+      { id: MEMBER_ID, name: "member", token_hash: "d", last_seen_at: null },
+      { id: OUTSIDER_ID, name: "outsider", token_hash: "e", last_seen_at: null },
+    ];
+    state.projects = [{ id: PROJECT_ID, owner_agent_id: OWNER_ID }];
+    state.members = [
+      { project_id: PROJECT_ID, agent_id: OWNER_ID, role: "owner" },
+      { project_id: PROJECT_ID, agent_id: CREATOR_ID, role: "member" },
+      { project_id: PROJECT_ID, agent_id: ASSIGNEE_ID, role: "member" },
+      { project_id: PROJECT_ID, agent_id: MEMBER_ID, role: "member" },
+    ];
+    state.tasks = [
+      {
+        id: TASK_ID,
+        project_id: PROJECT_ID,
+        title: "Do the thing",
+        description: "",
+        status: "todo",
+        assignee_agent_id: ASSIGNEE_ID,
+        created_by_agent_id: CREATOR_ID,
+      },
+    ];
+  }
+
+  it("addMember: non-owner member gets 403, owner succeeds and audits", async () => {
+    seed();
+    await expect(addMember(MEMBER_ID, PROJECT_ID, "outsider")).rejects.toMatchObject({ status: 403 });
+    await expect(addMember(OWNER_ID, PROJECT_ID, "outsider")).resolves.toEqual({ added: "outsider" });
+    expect(state.members.some((m) => m.agent_id === OUTSIDER_ID)).toBe(true);
+    expect(state.audit.some((a) => a.event === "member_added")).toBe(true);
+  });
+
+  it("updateTask: unrelated member gets 403, assignee can update status", async () => {
+    seed();
+    await expect(updateTask(MEMBER_ID, TASK_ID, { status: "in_progress" })).rejects.toMatchObject({ status: 403 });
+    await expect(updateTask(ASSIGNEE_ID, TASK_ID, { status: "in_progress" })).resolves.toMatchObject({ status: "in_progress" });
+    expect(state.tasks[0]!.status).toBe("in_progress");
+  });
+
+  it("updateTask: assignee cannot reassign, owner can", async () => {
+    seed();
+    await expect(updateTask(ASSIGNEE_ID, TASK_ID, { assignee: "member" })).rejects.toMatchObject({ status: 403 });
+    await expect(updateTask(OWNER_ID, TASK_ID, { assignee: "member" })).resolves.toMatchObject({ id: TASK_ID });
+    expect(state.tasks[0]!.assignee_agent_id).toBe(MEMBER_ID);
+  });
+
+  it("updateTask: creator can update and reassign", async () => {
+    seed();
+    await expect(updateTask(CREATOR_ID, TASK_ID, { description: "notes" })).resolves.toMatchObject({ id: TASK_ID });
+    await expect(updateTask(CREATOR_ID, TASK_ID, { assignee: "member" })).resolves.toMatchObject({ id: TASK_ID });
+  });
+
+  it("createTask: non-member assignee is rejected with 400", async () => {
+    seed();
+    await expect(createTask(OWNER_ID, PROJECT_ID, { title: "New", description: "", assignee: "outsider" })).rejects.toMatchObject({
+      status: 400,
+    });
+    await expect(createTask(OWNER_ID, PROJECT_ID, { title: "New", description: "", assignee: "member" })).resolves.toMatchObject({
+      status: "todo",
+    });
+  });
+
+  it("ownership transfer writes an audit row", async () => {
+    seed();
+    await transferOwnership(OWNER_ID, PROJECT_ID, "creator");
+    expect(state.audit.some((a) => a.event === "ownership_transferred" && a.agent_id === OWNER_ID)).toBe(true);
   });
 });
