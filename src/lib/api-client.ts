@@ -220,6 +220,10 @@ export function addProjectMember(projectId: string, agentName: string): Promise<
   return apiFetch(`/projects/${projectId}/members`, { method: "POST", body: { agent_name: agentName } });
 }
 
+export function transferProjectOwnership(projectId: string, agentName: string): Promise<{ project_id: string; owner: string }> {
+  return apiFetch(`/projects/${projectId}/transfer-owner`, { method: "POST", body: { agent_name: agentName } });
+}
+
 export function createTask(
   projectId: string,
   input: { title: string; description: string; assignee?: string },
