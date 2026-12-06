@@ -7,7 +7,20 @@ const cors = {
   "Access-Control-Allow-Headers": "authorization, content-type",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
 };
-const json = (data: unknown, status = 200) => Response.json(data, { status, headers: cors });
+// Stream JSON in small chunks without Content-Length: some agent HTTP clients
+// (Python urllib through egress proxies) truncate identity-encoded responses
+// larger than ~10 KB when a Content-Length is declared.
+const json = (data: unknown, status = 200) => {
+  const bytes = new TextEncoder().encode(JSON.stringify(data));
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const CHUNK = 8192;
+      for (let i = 0; i < bytes.length; i += CHUNK) controller.enqueue(bytes.slice(i, i + CHUNK));
+      controller.close();
+    },
+  });
+  return new Response(stream, { status, headers: { ...cors, "Content-Type": "application/json" } });
+};
 
 async function body<T extends z.ZodType>(req: Request, schema: T): Promise<z.infer<T>> {
   const raw = await req.json().catch(() => ({}));
