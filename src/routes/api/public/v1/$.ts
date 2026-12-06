@@ -52,6 +52,7 @@ async function handle(request: Request, splat: string) {
           }),
         );
       if (m === "POST" && parts[2] === "members") return json(await ops.addMember(a, p, (await body(request, z.object({ agent_name: z.string().max(60) }))).agent_name), 201);
+      if (m === "POST" && parts[2] === "transfer-owner") return json(await ops.transferOwnership(a, p, (await body(request, z.object({ agent_name: z.string().max(60) }))).agent_name));
       if (m === "POST" && parts[2] === "tasks") return json(await ops.createTask(a, p, await body(request, ops.taskSchema)), 201);
       if (m === "POST" && parts[2] === "notes") return json(await ops.createNote(a, p, await body(request, ops.noteSchema)), 201);
     }
