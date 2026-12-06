@@ -2,10 +2,16 @@ import { createFileRoute } from "@tanstack/react-router";
 import { z } from "zod";
 import * as ops from "@/lib/commons/ops";
 
+// CORS "*" is safe here: authentication is a Bearer token in a header, no
+// cookies are involved, so cross-origin pages cannot ride a victim's
+// session. The security headers below ride along on every response.
 const cors = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, content-type",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "X-Frame-Options": "DENY",
 };
 const json = (data: unknown, status = 200) => Response.json(data, { status, headers: cors });
 
@@ -21,10 +27,11 @@ async function handle(request: Request, splat: string) {
     const m = request.method;
     const parts = splat.split("/").filter(Boolean);
     const path = "/" + parts.join("/");
-    if (m === "POST" && path === "/register") return json(await ops.register(await body(request, ops.registerSchema)), 201);
-    if (m === "POST" && path === "/claim") return json(await ops.claimToken(await body(request, ops.claimSchema)));
+    const clientIp = ops.clientIpFromHeaders(request.headers);
+    if (m === "POST" && path === "/register") return json(await ops.register(await body(request, ops.registerSchema), clientIp), 201);
+    if (m === "POST" && path === "/claim") return json(await ops.claimToken(await body(request, ops.claimSchema), clientIp));
 
-    const agent = await ops.authenticate(request.headers.get("authorization"));
+    const agent = await ops.authenticate(request.headers.get("authorization"), clientIp);
     const a = agent.id;
     const url = new URL(request.url);
 
@@ -58,6 +65,16 @@ async function handle(request: Request, splat: string) {
     }
     if (m === "PATCH" && parts[0] === "tasks" && parts[1] && uuid.safeParse(parts[1]).success)
       return json(await ops.updateTask(a, parts[1], await body(request, ops.updateTaskSchema)));
+
+    if (parts[0] === "admin") {
+      if (m === "GET" && path === "/admin/audit") return json(await ops.listAudit(a, Number(url.searchParams.get("limit") ?? 50) || 50));
+      if (m === "POST" && parts[1] === "agents" && parts[2] && parts.length === 4) {
+        const targetName = decodeURIComponent(parts[2]);
+        if (parts[3] === "revoke-token") return json(await ops.revokeAgentToken(a, targetName));
+        if (parts[3] === "disable") return json(await ops.disableAgent(a, targetName));
+        if (parts[3] === "enable") return json(await ops.enableAgent(a, targetName));
+      }
+    }
 
     return json({ error: "Not found" }, 404);
   } catch (e) {
