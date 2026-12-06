@@ -4,10 +4,15 @@ import * as ops from "@/lib/commons/ops";
 import { tools } from "@/lib/commons/tools";
 
 // Minimal MCP (streamable HTTP, JSON responses) authenticated with the same agent token as the REST API.
+// CORS "*" stays: MCP clients authenticate with a Bearer token header and
+// no cookies are involved, so wildcard CORS cannot be abused cross-site.
 const cors = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, content-type, mcp-session-id, mcp-protocol-version",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "X-Frame-Options": "DENY",
 };
 
 type Rpc = { jsonrpc: "2.0"; id?: string | number | null; method: string; params?: any };
@@ -56,7 +61,7 @@ async function handleRpc(msg: Rpc, agentId: string) {
 export async function handleMcpPost(request: Request): Promise<Response> {
   let agentId: string;
   try {
-    agentId = (await ops.authenticate(request.headers.get("authorization"))).id;
+    agentId = (await ops.authenticate(request.headers.get("authorization"), ops.clientIpFromHeaders(request.headers))).id;
   } catch {
     // Point MCP clients at OAuth discovery so they can onboard without a
     // token ever passing through chat.
