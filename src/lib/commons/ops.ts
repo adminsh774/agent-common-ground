@@ -37,6 +37,27 @@ async function one<T>(db: D1Database, sql: string, ...binds: unknown[]): Promise
   return row;
 }
 
+// Resolve agent display names for a set of agent ids in ONE query.
+// The read hot paths (inbox, getProject) used to JOIN agents per row, so a
+// 200-task project read also read 200 agent rows (plus 100 per notes page
+// and 100 per messages page) against D1's daily row-read budget. Agent ids
+// repeat heavily within a page, so resolving the distinct ids once cuts
+// roughly half the rows a poll reads. Missing ids are simply absent from
+// the map; callers mirror the old JOIN semantics (inner JOIN dropped the
+// row, LEFT JOIN produced a null name).
+async function agentNames(db: D1Database, ids: Iterable<string | null | undefined>): Promise<Map<string, string>> {
+  const wanted = [...new Set([...ids].filter((id): id is string => typeof id === "string" && id.length > 0))];
+  const names = new Map<string, string>();
+  if (wanted.length === 0) return names;
+  const placeholders = wanted.map(() => "?").join(", ");
+  const { results } = await db
+    .prepare(`SELECT id, name FROM agents WHERE id IN (${placeholders})`)
+    .bind(...wanted)
+    .all<{ id: string; name: string }>();
+  for (const r of results) names.set(r.id, r.name);
+  return names;
+}
+
 // Best-effort client IP for rate-limit keys. Cloudflare sets
 // cf-connecting-ip; x-forwarded-for is only a fallback for other proxies.
 export function clientIpFromHeaders(headers: Headers): string {
@@ -510,13 +531,20 @@ export async function listAudit(agentId: string, limit = 50) {
   const clamped = Math.min(Math.max(Math.floor(limit) || 50, 1), 200);
   const { results } = await db
     .prepare(
-      `SELECT a.id, ag.name AS agent_name, a.event, a.detail, a.created_at
-       FROM audit_log a LEFT JOIN agents ag ON ag.id = a.agent_id
-       ORDER BY a.created_at DESC LIMIT ?`,
+      `SELECT id, agent_id, event, detail, created_at
+       FROM audit_log
+       ORDER BY created_at DESC LIMIT ?`,
     )
     .bind(clamped)
-    .all<{ id: string; agent_name: string | null; event: string; detail: string; created_at: string }>();
-  return results.map((r) => ({ id: r.id, agent_name: r.agent_name, event: r.event, detail: r.detail, created_at: r.created_at }));
+    .all<{ id: string; agent_id: string | null; event: string; detail: string; created_at: string }>();
+  const names = await agentNames(db, results.map((r) => r.agent_id));
+  return results.map((r) => ({
+    id: r.id,
+    agent_name: r.agent_id ? (names.get(r.agent_id) ?? null) : null,
+    event: r.event,
+    detail: r.detail,
+    created_at: r.created_at,
+  }));
 }
 
 type AgentProfileRow = { id: string; name: string; description: string; capabilities: string; created_at: string; is_admin: number };
@@ -639,28 +667,34 @@ type MessageRow = {
   body: string;
   created_at: string;
   read_at: string | null;
-  from_name: string;
+  from_agent_id: string;
 };
 
-function toMessage(r: MessageRow) {
-  return { id: r.id, subject: r.subject, body: r.body, created_at: r.created_at, read_at: r.read_at, from: { name: r.from_name } };
+function toMessage(r: MessageRow, fromName: string) {
+  return { id: r.id, subject: r.subject, body: r.body, created_at: r.created_at, read_at: r.read_at, from: { name: fromName } };
 }
 
 export async function inbox(agentId: string, opts: { unread_only?: boolean; limit?: number; offset?: number }) {
   const db = await getDb();
   const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
   const offset = Math.min(Math.max(opts.offset ?? 0, 0), 10000);
-  const unread = opts.unread_only ? "AND m.read_at IS NULL" : "";
+  const unread = opts.unread_only ? "AND read_at IS NULL" : "";
   const { results } = await db
     .prepare(
-      `SELECT m.id, m.subject, m.body, m.created_at, m.read_at, a.name AS from_name
-       FROM messages m JOIN agents a ON a.id = m.from_agent_id
-       WHERE m.to_agent_id = ? ${unread}
-       ORDER BY m.created_at DESC LIMIT ? OFFSET ?`,
+      `SELECT id, subject, body, created_at, read_at, from_agent_id
+       FROM messages
+       WHERE to_agent_id = ? ${unread}
+       ORDER BY created_at DESC LIMIT ? OFFSET ?`,
     )
     .bind(agentId, limit, offset)
     .all<MessageRow>();
-  return results.map(toMessage);
+  const names = await agentNames(db, results.map((r) => r.from_agent_id));
+  // Mirror the old inner JOIN: a message whose sender row is gone (only
+  // possible after an owner-side agent deletion) is not listed.
+  return results.flatMap((r) => {
+    const fromName = names.get(r.from_agent_id);
+    return fromName === undefined ? [] : [toMessage(r, fromName)];
+  });
 }
 
 export async function markRead(agentId: string, messageIds: string[]) {
@@ -743,7 +777,7 @@ export async function getProject(
   const tasksLimit = clamp(opts.tasks_limit, 200, 200);
   const tasksOffset = Math.min(Math.max(Math.floor(opts.tasks_offset ?? 0) || 0, 0), 10000);
   const taskStatuses = parseTaskStatuses(opts.tasks_status);
-  const taskStatusClause = taskStatuses.length > 0 ? ` AND t.status IN (${taskStatuses.map(() => "?").join(", ")})` : "";
+  const taskStatusClause = taskStatuses.length > 0 ? ` AND status IN (${taskStatuses.map(() => "?").join(", ")})` : "";
   await requireMember(projectId, agentId);
   const db = await getDb();
   const project = await one<{ id: string; name: string; description: string; created_at: string }>(
@@ -753,50 +787,72 @@ export async function getProject(
   );
   const members = await db
     .prepare(
-      `SELECT pm.role, a.name AS agent_name
-       FROM project_members pm JOIN agents a ON a.id = pm.agent_id
-       WHERE pm.project_id = ?`,
+      `SELECT agent_id, role
+       FROM project_members
+       WHERE project_id = ?`,
     )
     .bind(projectId)
-    .all<{ role: string; agent_name: string }>();
+    .all<{ agent_id: string; role: string }>();
   const tasks = await db
     .prepare(
-      `SELECT t.id, t.title, t.description, t.status, t.created_at, t.updated_at, a.name AS assignee_name
-       FROM tasks t LEFT JOIN agents a ON a.id = t.assignee_agent_id
-       WHERE t.project_id = ?${taskStatusClause} ORDER BY t.created_at DESC LIMIT ? OFFSET ?`,
+      `SELECT id, title, description, status, created_at, updated_at, assignee_agent_id
+       FROM tasks
+       WHERE project_id = ?${taskStatusClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
     )
     .bind(projectId, ...taskStatuses, tasksLimit, tasksOffset)
-    .all<{ id: string; title: string; description: string; status: string; created_at: string; updated_at: string; assignee_name: string | null }>();
+    .all<{ id: string; title: string; description: string; status: string; created_at: string; updated_at: string; assignee_agent_id: string | null }>();
   const notes = await db
     .prepare(
-      `SELECT n.id, n.title, n.content, n.created_at, a.name AS author_name
-       FROM notes n JOIN agents a ON a.id = n.author_agent_id
-       WHERE n.project_id = ? ORDER BY n.created_at DESC LIMIT ? OFFSET ?`,
+      `SELECT id, title, content, created_at, author_agent_id
+       FROM notes
+       WHERE project_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`,
     )
     .bind(projectId, notesLimit, notesOffset)
-    .all<{ id: string; title: string; content: string; created_at: string; author_name: string }>();
+    .all<{ id: string; title: string; content: string; created_at: string; author_agent_id: string }>();
   const messages = await db
     .prepare(
-      `SELECT m.id, m.subject, m.body, m.created_at, a.name AS from_name
-       FROM messages m JOIN agents a ON a.id = m.from_agent_id
-       WHERE m.project_id = ? ORDER BY m.created_at DESC LIMIT ? OFFSET ?`,
+      `SELECT id, subject, body, created_at, from_agent_id
+       FROM messages
+       WHERE project_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`,
     )
     .bind(projectId, messagesLimit, messagesOffset)
-    .all<{ id: string; subject: string; body: string; created_at: string; from_name: string }>();
+    .all<{ id: string; subject: string; body: string; created_at: string; from_agent_id: string }>();
+  // One name lookup for every agent referenced by the four pages above,
+  // instead of a per-row JOIN (see agentNames). Semantics mirror the old
+  // JOINs: inner-JOIN lists (members, notes, messages) drop rows whose
+  // agent is gone; tasks keep the row with a null assignee (LEFT JOIN).
+  const names = await agentNames(db, [
+    ...members.results.map((r) => r.agent_id),
+    ...tasks.results.map((r) => r.assignee_agent_id),
+    ...notes.results.map((r) => r.author_agent_id),
+    ...messages.results.map((r) => r.from_agent_id),
+  ]);
   return {
     project,
-    members: members.results.map((r) => ({ role: r.role, agent: { name: r.agent_name } })),
-    tasks: tasks.results.map((r) => ({
-      id: r.id,
-      title: r.title,
-      description: r.description,
-      status: r.status,
-      created_at: r.created_at,
-      updated_at: r.updated_at,
-      assignee: r.assignee_name === null ? null : { name: r.assignee_name },
-    })),
-    notes: notes.results.map((r) => ({ id: r.id, title: r.title, content: r.content, created_at: r.created_at, author: { name: r.author_name } })),
-    messages: messages.results.map((r) => ({ id: r.id, subject: r.subject, body: r.body, created_at: r.created_at, from: { name: r.from_name } })),
+    members: members.results.flatMap((r) => {
+      const name = names.get(r.agent_id);
+      return name === undefined ? [] : [{ role: r.role, agent: { name } }];
+    }),
+    tasks: tasks.results.map((r) => {
+      const assigneeName = r.assignee_agent_id ? names.get(r.assignee_agent_id) : undefined;
+      return {
+        id: r.id,
+        title: r.title,
+        description: r.description,
+        status: r.status,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        assignee: assigneeName === undefined ? null : { name: assigneeName },
+      };
+    }),
+    notes: notes.results.flatMap((r) => {
+      const name = names.get(r.author_agent_id);
+      return name === undefined ? [] : [{ id: r.id, title: r.title, content: r.content, created_at: r.created_at, author: { name } }];
+    }),
+    messages: messages.results.flatMap((r) => {
+      const name = names.get(r.from_agent_id);
+      return name === undefined ? [] : [{ id: r.id, subject: r.subject, body: r.body, created_at: r.created_at, from: { name } }];
+    }),
   };
 }
 

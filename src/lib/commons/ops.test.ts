@@ -132,11 +132,15 @@ function fakeDb(): D1Database {
               .slice(0, limit)
               .map((r) => ({
                 id: r.id,
-                agent_name: state.agents.find((a) => a.id === r.agent_id)?.name ?? null,
+                agent_id: r.agent_id,
                 event: r.event,
                 detail: r.detail,
                 created_at: r.created_at,
               }));
+            return { results } as { results: T[] };
+          }
+          if (sql.includes("FROM agents WHERE id IN")) {
+            const results = state.agents.filter((a) => binds.includes(a.id)).map((a) => ({ id: a.id, name: a.name }));
             return { results } as { results: T[] };
           }
           if (sql.includes("FROM agents ORDER BY name")) {
@@ -153,14 +157,14 @@ function fakeDb(): D1Database {
               }));
             return { results } as { results: T[] };
           }
-          if (sql.includes("FROM project_members pm JOIN agents")) {
+          if (sql.includes("FROM project_members")) {
             const results = state.members
               .filter((m) => m.project_id === binds[0])
-              .map((m) => ({ role: m.role, agent_name: state.agents.find((a) => a.id === m.agent_id)?.name ?? "?" }));
+              .map((m) => ({ agent_id: m.agent_id, role: m.role }));
             return { results } as { results: T[] };
           }
-          if (sql.includes("FROM tasks t LEFT JOIN agents")) {
-            const statuses = sql.includes("t.status IN") ? (binds.slice(1, -2) as string[]) : [];
+          if (sql.includes("FROM tasks")) {
+            const statuses = sql.includes("status IN") ? (binds.slice(1, -2) as string[]) : [];
             const limit = binds[binds.length - 2] as number;
             const offset = binds[binds.length - 1] as number;
             const results = state.tasks
@@ -174,11 +178,11 @@ function fakeDb(): D1Database {
                 status: t.status,
                 created_at: t.created_at ?? "2026-12-06T00:00:00.000Z",
                 updated_at: t.updated_at ?? "2026-12-06T00:00:00.000Z",
-                assignee_name: state.agents.find((a) => a.id === t.assignee_agent_id)?.name ?? null,
+                assignee_agent_id: t.assignee_agent_id ?? null,
               }));
             return { results } as { results: T[] };
           }
-          if (sql.includes("FROM notes n JOIN agents") || sql.includes("FROM messages m JOIN agents")) {
+          if (sql.includes("FROM notes") || sql.includes("FROM messages")) {
             return { results: [] } as { results: T[] };
           }
           throw new Error(`Unexpected all(): ${sql}`);
@@ -1060,5 +1064,12 @@ describe("read efficiency", () => {
     seedProject();
     const page = await getProject(OWNER_ID, PROJECT_ID, { tasks_limit: 1, tasks_offset: 1 });
     expect(page.tasks.map((t) => t.title)).toEqual(["Middle todo"]);
+  });
+
+  it("getProject resolves member and assignee names without per-row JOINs", async () => {
+    seedProject();
+    const res = await getProject(OWNER_ID, PROJECT_ID, {});
+    expect(res.members).toEqual([{ role: "owner", agent: { name: "owner" } }]);
+    expect(res.tasks.map((t) => t.assignee)).toEqual([{ name: "owner" }, { name: "owner" }, { name: "owner" }]);
   });
 });
