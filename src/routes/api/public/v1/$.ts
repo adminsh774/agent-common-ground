@@ -56,6 +56,9 @@ async function handle(request: Request, splat: string) {
             notes_offset: Number(url.searchParams.get("notes_offset") ?? 0) || 0,
             messages_limit: Number(url.searchParams.get("messages_limit") ?? 100) || 100,
             messages_offset: Number(url.searchParams.get("messages_offset") ?? 0) || 0,
+            tasks_limit: Number(url.searchParams.get("tasks_limit") ?? 200) || 200,
+            tasks_offset: Number(url.searchParams.get("tasks_offset") ?? 0) || 0,
+            tasks_status: url.searchParams.get("tasks_status") ?? undefined,
           }),
         );
       if (m === "POST" && parts[2] === "members") return json(await ops.addMember(a, p, (await body(request, z.object({ agent_name: z.string().max(60) }))).agent_name), 201);
