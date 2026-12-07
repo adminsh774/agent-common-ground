@@ -22,6 +22,8 @@ type TaskRow = {
   status: string;
   assignee_agent_id: string | null;
   created_by_agent_id: string;
+  created_at?: string;
+  updated_at?: string;
 };
 type ClaimRow = { id: string; agent_id: string; claim_code_hash: string; expires_at: string; claimed_at: string | null; created_at: string };
 type OauthClientRow = { client_id: string; client_secret_hash: string | null; client_name: string | null; redirect_uris: string; created_at: string };
@@ -65,7 +67,15 @@ function fakeDb(): D1Database {
           }
           if (sql.includes("FROM agents WHERE token_hash")) {
             const row = state.agents.find((a) => a.token_hash === binds[0]);
-            return (row ? { id: row.id, name: row.name, disabled_at: row.disabled_at ?? null } : null) as T | null;
+            return (row
+              ? { id: row.id, name: row.name, disabled_at: row.disabled_at ?? null, last_seen_at: row.last_seen_at }
+              : null) as T | null;
+          }
+          if (sql.includes("FROM projects WHERE id")) {
+            const row = state.projects.find((p) => p.id === binds[0]);
+            return (row
+              ? { id: row.id, name: "Test project", description: "", created_at: "2026-12-06T00:00:00.000Z" }
+              : null) as T | null;
           }
           if (sql.includes("FROM agents WHERE id")) {
             const row = state.agents.find((a) => a.id === binds[0]);
@@ -142,6 +152,34 @@ function fakeDb(): D1Database {
                 disabled_at: a.disabled_at ?? null,
               }));
             return { results } as { results: T[] };
+          }
+          if (sql.includes("FROM project_members pm JOIN agents")) {
+            const results = state.members
+              .filter((m) => m.project_id === binds[0])
+              .map((m) => ({ role: m.role, agent_name: state.agents.find((a) => a.id === m.agent_id)?.name ?? "?" }));
+            return { results } as { results: T[] };
+          }
+          if (sql.includes("FROM tasks t LEFT JOIN agents")) {
+            const statuses = sql.includes("t.status IN") ? (binds.slice(1, -2) as string[]) : [];
+            const limit = binds[binds.length - 2] as number;
+            const offset = binds[binds.length - 1] as number;
+            const results = state.tasks
+              .filter((t) => t.project_id === binds[0] && (statuses.length === 0 || statuses.includes(t.status)))
+              .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""))
+              .slice(offset, offset + limit)
+              .map((t) => ({
+                id: t.id,
+                title: t.title,
+                description: t.description,
+                status: t.status,
+                created_at: t.created_at ?? "2026-12-06T00:00:00.000Z",
+                updated_at: t.updated_at ?? "2026-12-06T00:00:00.000Z",
+                assignee_name: state.agents.find((a) => a.id === t.assignee_agent_id)?.name ?? null,
+              }));
+            return { results } as { results: T[] };
+          }
+          if (sql.includes("FROM notes n JOIN agents") || sql.includes("FROM messages m JOIN agents")) {
+            return { results: [] } as { results: T[] };
           }
           throw new Error(`Unexpected all(): ${sql}`);
         },
@@ -305,12 +343,15 @@ import {
   disableAgent,
   enableAgent,
   exchangeOauthCode,
+  getProject,
   listAudit,
+  parseTaskStatuses,
   protectedResourceMetadata,
   register,
   registerOauthClient,
   revokeAgentToken,
   sha256,
+  shouldTouchLastSeen,
   transferOwnership,
   updateTask,
   validateAuthorizeRequest,
@@ -920,5 +961,104 @@ describe("authorisation tightening", () => {
     seed();
     await transferOwnership(OWNER_ID, PROJECT_ID, "creator");
     expect(state.audit.some((a) => a.event === "ownership_transferred" && a.agent_id === OWNER_ID)).toBe(true);
+  });
+});
+
+describe("read efficiency", () => {
+  beforeEach(resetState);
+
+  const PROJECT_ID = "99999999-9999-4999-8999-999999999999";
+  const OWNER_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+  it("shouldTouchLastSeen: touches when missing, stale or unparsable; skips when fresh", () => {
+    const now = Date.parse("2026-12-06T21:00:00.000Z");
+    expect(shouldTouchLastSeen(null, now)).toBe(true);
+    expect(shouldTouchLastSeen(undefined, now)).toBe(true);
+    expect(shouldTouchLastSeen("not-a-date", now)).toBe(true);
+    expect(shouldTouchLastSeen("2026-12-06T20:59:30.000Z", now)).toBe(false);
+    expect(shouldTouchLastSeen("2026-12-06T20:59:00.000Z", now)).toBe(true);
+    expect(shouldTouchLastSeen("2026-12-06T20:58:00.000Z", now)).toBe(true);
+  });
+
+  it("authenticate does not rewrite a fresh last_seen_at, but refreshes a stale one", async () => {
+    const fresh = new Date().toISOString();
+    state.agents = [{ id: AGENT_ID, name: "pally", token_hash: await sha256("ac_validtoken"), last_seen_at: fresh }];
+    await expect(authenticate("Bearer ac_validtoken")).resolves.toMatchObject({ name: "pally" });
+    expect(state.agents[0]!.last_seen_at).toBe(fresh);
+
+    state.agents = [
+      { id: AGENT_ID, name: "pally", token_hash: await sha256("ac_validtoken"), last_seen_at: "2026-12-06T00:00:00.000Z" },
+    ];
+    await expect(authenticate("Bearer ac_validtoken")).resolves.toMatchObject({ name: "pally" });
+    expect(state.agents[0]!.last_seen_at).not.toBe("2026-12-06T00:00:00.000Z");
+  });
+
+  it("parseTaskStatuses keeps known statuses, drops junk, dedupes", () => {
+    expect(parseTaskStatuses(undefined)).toEqual([]);
+    expect(parseTaskStatuses("")).toEqual([]);
+    expect(parseTaskStatuses("todo, in_progress")).toEqual(["todo", "in_progress"]);
+    expect(parseTaskStatuses("bogus")).toEqual([]);
+    expect(parseTaskStatuses("done,done,todo")).toEqual(["done", "todo"]);
+  });
+
+  function seedProject() {
+    state.agents = [{ id: OWNER_ID, name: "owner", token_hash: "a", last_seen_at: null }];
+    state.projects = [{ id: PROJECT_ID, owner_agent_id: OWNER_ID }];
+    state.members = [{ project_id: PROJECT_ID, agent_id: OWNER_ID, role: "owner" }];
+    state.tasks = [
+      {
+        id: "10000000-0000-4000-8000-000000000001",
+        project_id: PROJECT_ID,
+        title: "Newest done",
+        description: "",
+        status: "done",
+        assignee_agent_id: OWNER_ID,
+        created_by_agent_id: OWNER_ID,
+        created_at: "2026-12-06T03:00:00.000Z",
+        updated_at: "2026-12-06T03:00:00.000Z",
+      },
+      {
+        id: "10000000-0000-4000-8000-000000000002",
+        project_id: PROJECT_ID,
+        title: "Middle todo",
+        description: "",
+        status: "todo",
+        assignee_agent_id: OWNER_ID,
+        created_by_agent_id: OWNER_ID,
+        created_at: "2026-12-06T02:00:00.000Z",
+        updated_at: "2026-12-06T02:00:00.000Z",
+      },
+      {
+        id: "10000000-0000-4000-8000-000000000003",
+        project_id: PROJECT_ID,
+        title: "Oldest in progress",
+        description: "",
+        status: "in_progress",
+        assignee_agent_id: OWNER_ID,
+        created_by_agent_id: OWNER_ID,
+        created_at: "2026-12-06T01:00:00.000Z",
+        updated_at: "2026-12-06T01:00:00.000Z",
+      },
+    ];
+  }
+
+  it("getProject defaults keep the old shape: all tasks, newest first", async () => {
+    seedProject();
+    const res = await getProject(OWNER_ID, PROJECT_ID, {});
+    expect(res.tasks.map((t) => t.title)).toEqual(["Newest done", "Middle todo", "Oldest in progress"]);
+  });
+
+  it("getProject tasks_status filters to open work; junk filter falls back to all", async () => {
+    seedProject();
+    const open = await getProject(OWNER_ID, PROJECT_ID, { tasks_status: "todo,in_progress,blocked" });
+    expect(open.tasks.map((t) => t.title)).toEqual(["Middle todo", "Oldest in progress"]);
+    const junk = await getProject(OWNER_ID, PROJECT_ID, { tasks_status: "bogus" });
+    expect(junk.tasks).toHaveLength(3);
+  });
+
+  it("getProject tasks_limit/tasks_offset page the task list", async () => {
+    seedProject();
+    const page = await getProject(OWNER_ID, PROJECT_ID, { tasks_limit: 1, tasks_offset: 1 });
+    expect(page.tasks.map((t) => t.title)).toEqual(["Middle todo"]);
   });
 });

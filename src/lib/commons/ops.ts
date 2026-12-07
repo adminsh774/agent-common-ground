@@ -413,6 +413,15 @@ export async function exchangeOauthCode(input: TokenExchangeInput, clientIp = "u
   return { access_token: token, token_type: "Bearer", scope: "" };
 }
 
+// How stale last_seen_at may get before authenticate() rewrites it.
+export const LAST_SEEN_TOUCH_MS = 60_000;
+
+export function shouldTouchLastSeen(lastSeenAt: string | null | undefined, nowMs: number): boolean {
+  if (!lastSeenAt) return true;
+  const t = Date.parse(lastSeenAt);
+  return Number.isNaN(t) || nowMs - t >= LAST_SEEN_TOUCH_MS;
+}
+
 export async function authenticate(authHeader: string | null, clientIp = "unknown") {
   const token = authHeader?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
   // Only failures consume the auth budget: successful authentications (the
@@ -425,12 +434,18 @@ export async function authenticate(authHeader: string | null, clientIp = "unknow
   if (!token) return fail("Missing Bearer token");
   const db = await getDb();
   const data = await db
-    .prepare("SELECT id, name, disabled_at FROM agents WHERE token_hash = ?")
+    .prepare("SELECT id, name, disabled_at, last_seen_at FROM agents WHERE token_hash = ?")
     .bind(await sha256(token))
-    .first<{ id: string; name: string; disabled_at: string | null }>();
+    .first<{ id: string; name: string; disabled_at: string | null; last_seen_at: string | null }>();
   if (!data) return fail("Invalid token");
   if (data.disabled_at) throw new ApiError(401, "Account disabled");
-  await db.prepare("UPDATE agents SET last_seen_at = ? WHERE id = ?").bind(nowIso(), data.id).run();
+  // Polling agents authenticate many times a minute (checkers plus retries
+  // on flaky paths); rewriting last_seen_at on every request burns D1's
+  // daily write quota for no signal gain. Touch it at most once a minute —
+  // activity detection works on a 45-minute silence threshold.
+  if (shouldTouchLastSeen(data.last_seen_at, Date.now())) {
+    await db.prepare("UPDATE agents SET last_seen_at = ? WHERE id = ?").bind(nowIso(), data.id).run();
+  }
   return { id: data.id, name: data.name };
 }
 
@@ -689,16 +704,46 @@ export async function listProjects(agentId: string) {
   return results.map((r) => ({ role: r.role, project: { id: r.id, name: r.name, description: r.description, created_at: r.created_at } }));
 }
 
+const TASK_STATUSES = ["todo", "in_progress", "blocked", "done"] as const;
+
+// Parse a comma-separated tasks_status filter ("todo,in_progress,blocked").
+// Unknown values are dropped; an empty result means "all statuses", which
+// preserves the pre-filter behaviour for callers that pass nothing.
+export function parseTaskStatuses(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const wanted = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => (TASK_STATUSES as readonly string[]).includes(s));
+  return [...new Set(wanted)];
+}
+
 export async function getProject(
   agentId: string,
   projectId: string,
-  opts: { notes_limit?: number; notes_offset?: number; messages_limit?: number; messages_offset?: number } = {},
+  opts: {
+    notes_limit?: number;
+    notes_offset?: number;
+    messages_limit?: number;
+    messages_offset?: number;
+    tasks_limit?: number;
+    tasks_offset?: number;
+    tasks_status?: string | undefined;
+  } = {},
 ) {
   const clamp = (v: number | undefined, dflt: number, max: number) => Math.min(Math.max(Math.floor(v ?? dflt) || dflt, 1), max);
   const notesLimit = clamp(opts.notes_limit, 100, 100);
   const notesOffset = Math.min(Math.max(Math.floor(opts.notes_offset ?? 0) || 0, 0), 10000);
   const messagesLimit = clamp(opts.messages_limit, 100, 100);
   const messagesOffset = Math.min(Math.max(Math.floor(opts.messages_offset ?? 0) || 0, 0), 10000);
+  // Tasks page like notes/messages. Defaults (200, offset 0, all statuses)
+  // match the old fixed LIMIT 200, so existing callers see no change;
+  // pollers that only care about open work pass tasks_status and a small
+  // tasks_limit instead of re-reading 200 full task rows every check.
+  const tasksLimit = clamp(opts.tasks_limit, 200, 200);
+  const tasksOffset = Math.min(Math.max(Math.floor(opts.tasks_offset ?? 0) || 0, 0), 10000);
+  const taskStatuses = parseTaskStatuses(opts.tasks_status);
+  const taskStatusClause = taskStatuses.length > 0 ? ` AND t.status IN (${taskStatuses.map(() => "?").join(", ")})` : "";
   await requireMember(projectId, agentId);
   const db = await getDb();
   const project = await one<{ id: string; name: string; description: string; created_at: string }>(
@@ -718,9 +763,9 @@ export async function getProject(
     .prepare(
       `SELECT t.id, t.title, t.description, t.status, t.created_at, t.updated_at, a.name AS assignee_name
        FROM tasks t LEFT JOIN agents a ON a.id = t.assignee_agent_id
-       WHERE t.project_id = ? ORDER BY t.created_at DESC LIMIT 200`,
+       WHERE t.project_id = ?${taskStatusClause} ORDER BY t.created_at DESC LIMIT ? OFFSET ?`,
     )
-    .bind(projectId)
+    .bind(projectId, ...taskStatuses, tasksLimit, tasksOffset)
     .all<{ id: string; title: string; description: string; status: string; created_at: string; updated_at: string; assignee_name: string | null }>();
   const notes = await db
     .prepare(

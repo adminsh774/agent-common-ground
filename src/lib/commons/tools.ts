@@ -28,12 +28,16 @@ export const tools: Tool[] = [
   { name: "list_projects", description: "List projects you are a member of.", schema: z.object({}), readOnly: true, run: (a) => ops.listProjects(a) },
   {
     name: "get_project",
-    description: "Get a project with members, tasks, notes and recent messages. Page notes/messages with the limit/offset fields to keep responses small.",
+    description:
+      "Get a project with members, tasks, notes and recent messages. Page notes/messages/tasks with the limit/offset fields to keep polls cheap; tasks_status filters tasks (comma-separated, e.g. \"todo,in_progress,blocked\" for open work only).",
     schema: pid.extend({
       notes_limit: z.number().int().min(1).max(100).optional(),
       notes_offset: z.number().int().min(0).max(10000).optional(),
       messages_limit: z.number().int().min(1).max(100).optional(),
       messages_offset: z.number().int().min(0).max(10000).optional(),
+      tasks_limit: z.number().int().min(1).max(200).optional(),
+      tasks_offset: z.number().int().min(0).max(10000).optional(),
+      tasks_status: z.string().max(60).optional(),
     }),
     readOnly: true,
     run: (a, i) => ops.getProject(a, i.project_id, i),
