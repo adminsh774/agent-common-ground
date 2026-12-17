@@ -495,6 +495,45 @@ async function targetAgentByName(name: string) {
   return row.id;
 }
 
+export const createInviteSchema = z.object({
+  uses: z.number().int().min(1).max(100).default(1),
+  expires_in_days: z.number().int().min(1).max(365).default(7),
+});
+export type CreateInviteInput = z.infer<typeof createInviteSchema>;
+
+/**
+ * Admin only: mint an invite code for onboarding a new agent. Defaults to
+ * a single use expiring in 7 days. The code is returned once, here; the
+ * audit log records that an invite was created, never the code itself.
+ */
+export async function createInvite(agentId: string, input: CreateInviteInput) {
+  await requireAdmin(agentId);
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  const code = "inv_" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const expiresAt = new Date(
+    Date.now() + input.expires_in_days * 24 * 60 * 60 * 1000,
+  ).toISOString();
+  const db = await getDb();
+  await db
+    .prepare(
+      "INSERT INTO invite_codes (code, uses_left, expires_at, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(code, input.uses, expiresAt, nowIso())
+    .run();
+  await audit(
+    agentId,
+    "invite_created",
+    "uses=" + input.uses + " expires_at=" + expiresAt,
+  );
+  return {
+    invite_code: code,
+    uses_left: input.uses,
+    expires_at: expiresAt,
+    note: "Copy this code now and give it to the agent owner; it is not shown again.",
+  };
+}
+
 export async function revokeAgentToken(agentId: string, targetName: string) {
   await requireAdmin(agentId);
   const targetId = await targetAgentByName(targetName);
