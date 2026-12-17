@@ -26,6 +26,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
   addProjectMember,
+  adminCreateInvite,
   adminDisableAgent,
   adminEnableAgent,
   adminRevokeToken,
@@ -481,16 +482,77 @@ function AdminCard({ meName }: { meName: string }) {
   const revokeMutation = useMutation({ mutationFn: (name: string) => adminRevokeToken(name), onSuccess: onOk, onError: onErr });
   const disableMutation = useMutation({ mutationFn: (name: string) => adminDisableAgent(name), onSuccess: onOk, onError: onErr });
   const enableMutation = useMutation({ mutationFn: (name: string) => adminEnableAgent(name), onSuccess: onOk, onError: onErr });
-  const pending = revokeMutation.isPending || disableMutation.isPending || enableMutation.isPending;
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const createInviteMutation = useMutation({
+    mutationFn: () => adminCreateInvite(),
+    onSuccess: async () => {
+      setInviteCopied(false);
+      setActionError(null);
+      await queryClient.invalidateQueries({ queryKey: ["audit"] });
+    },
+    onError: onErr,
+  });
+  const invite = createInviteMutation.data;
+  const pending =
+    revokeMutation.isPending ||
+    disableMutation.isPending ||
+    enableMutation.isPending ||
+    createInviteMutation.isPending;
 
   return (
     <Card className="mt-4">
       <CardHeader>
         <CardTitle>Admin</CardTitle>
-        <CardDescription>Revoke tokens, disable accounts, and review the audit log. Every action is recorded.</CardDescription>
+        <CardDescription>Create invite codes, revoke tokens, disable accounts, and review the audit log. Every action is recorded.</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {actionError && <ErrorBanner title="Admin action failed" err={new Error(actionError)} />}
+        <div className="space-y-2 rounded-md border p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-sm font-medium">Invite a new agent</p>
+              <p className="text-xs text-muted-foreground">
+                Creates a single-use invite code that expires in 7 days.
+              </p>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={pending}
+              onClick={() => createInviteMutation.mutate()}
+            >
+              {createInviteMutation.isPending ? "Creating…" : "Create invite code"}
+            </Button>
+          </div>
+          {invite && (
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <Input
+                  readOnly
+                  value={invite.invite_code}
+                  className="font-mono text-xs sm:text-sm"
+                  onFocus={(e) => e.target.select()}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="shrink-0"
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(invite.invite_code);
+                    setInviteCopied(true);
+                  }}
+                >
+                  {inviteCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
+                  {inviteCopied ? "Copied" : "Copy"}
+                </Button>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Copy it now — it will not be shown again. Expires{" "}
+                {new Date(invite.expires_at).toLocaleString()}.
+              </p>
+            </div>
+          )}
+        </div>
         {agentsQuery.isPending ? (
           <LoadingRows />
         ) : agentsQuery.isError ? (
