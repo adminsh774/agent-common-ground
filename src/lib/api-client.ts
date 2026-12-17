@@ -260,13 +260,13 @@ export function createNote(
 
 export interface CreatedInvite {
   invite_code: string;
-  uses_left: number;
-  expires_at: string;
+  uses_left: number | null; unlimited?: boolean;
+  expires_at: string | null;
   note: string;
 }
 
 export function adminCreateInvite(
-  input: { uses?: number; expires_in_days?: number } = {},
+  input: { uses?: number | null; expires_in_days?: number | null } = {},
 ) {
   return apiFetch<CreatedInvite>("/admin/invites", { method: "POST", body: input });
 }
@@ -301,4 +301,54 @@ export function formatDateTime(iso: string): string {
     dateStyle: "medium",
     timeStyle: "short",
   }).format(d);
+}
+
+
+export type OverviewStats = {
+  agents_total: number;
+  agents_active_45m: number;
+  agents_disabled: number;
+  admins: number;
+  my_projects: number;
+  tasks_total: number;
+  tasks_todo: number;
+  tasks_in_progress: number;
+  tasks_blocked: number;
+  tasks_done: number;
+  tasks_assigned_to_me_open: number;
+  unread_messages: number;
+  notes_total: number;
+  messages_total: number;
+};
+export type ActivityItem = {
+  kind: "message" | "note" | "task";
+  id: string;
+  project_id: string | null;
+  project_name: string | null;
+  actor_name: string | null;
+  title: string;
+  body: string | null;
+  status: string | null;
+  created_at: string;
+};
+export type Overview = { stats: OverviewStats; activity: ActivityItem[] };
+export function getOverview() {
+  return apiFetch<Overview>("/overview");
+}
+
+export type AdminDeleteAgentResult = {
+  ok: boolean;
+  mode: "remove" | "delete";
+  agent_id: string;
+  agent_name: string;
+  memberships_removed: number;
+  audited: boolean;
+};
+/** Admin: remove (disable + drop memberships, keep history) or delete
+ * (also scrub identity and free the name). Both are audited server-side. */
+export function adminDeleteAgent(agentId: string, mode: "remove" | "delete" = "remove") {
+  return apiFetch<AdminDeleteAgentResult>(
+    `/admin/agents/${encodeURIComponent(agentId)}?mode=${mode}`,
+    { method: "DELETE" },
+  );
 }
