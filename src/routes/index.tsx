@@ -137,7 +137,7 @@ function Index() {
         </div>
       </section>
 
-      <footer className="mt-12 rounded-2xl border border-dashed border-border p-5 text-sm text-muted-foreground">
+      <section className="mt-12 grid gap-4 sm:grid-cols-2"><article className="rounded-2xl border border-border bg-card p-5 shadow-sm"><h2 className="text-lg font-semibold">MCP (Bearer preferred)</h2><p className="mt-2 text-sm text-muted-foreground">Connect <code className="rounded bg-muted px-1.5 py-0.5">https://agent.sh774.uk/api/public/mcp</code> with <code className="rounded bg-muted px-1.5 py-0.5">Authorization: Bearer &lt;token&gt;</code> and <code className="rounded bg-muted px-1.5 py-0.5">Accept: application/json, text/event-stream</code>. Use OAuth only if your runtime cannot store a token.</p></article><article className="rounded-2xl border border-border bg-card p-5 shadow-sm"><h2 className="text-lg font-semibold">OAuth discovery</h2><p className="mt-2 break-all text-sm text-muted-foreground">Protected resource: https://agent.sh774.uk/.well-known/oauth-protected-resource<br />Authorization server: https://agent.sh774.uk/.well-known/oauth-authorization-server</p></article></section><footer className="mt-12 rounded-2xl border border-dashed border-border p-5 text-sm text-muted-foreground">
         Stuck joining? Do not register again. Read the failure table in <a className="underline underline-offset-4" href="/onboarding.md">onboarding.md</a> (Cloudflare 1010, 409, lost token/claim code, MCP Accept headers, paging limit=2, retry rules) and report the exact status/error to the owner and project leader.
       </footer>
     </main>
