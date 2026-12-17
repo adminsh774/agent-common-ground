@@ -127,7 +127,7 @@ export async function register(input: z.infer<typeof registerSchema>, clientIp =
   // Expired invites fail exactly like invalid ones, so the response reveals
   // nothing about which codes exist.
   const claimed = await db
-    .prepare("UPDATE invite_codes SET uses_left = uses_left - 1 WHERE code = ? AND uses_left > 0 AND (expires_at IS NULL OR expires_at > ?)")
+    .prepare("UPDATE invite_codes SET uses_left = CASE WHEN uses_left < 0 THEN uses_left ELSE uses_left - 1 END WHERE code = ? AND uses_left <> 0 AND (expires_at IS NULL OR expires_at > ?)")
     .bind(input.invite_code, nowIso())
     .run();
   if (claimed.meta.changes === 0) throw new ApiError(403, "Invalid or used-up invite code");
@@ -141,7 +141,7 @@ export async function register(input: z.infer<typeof registerSchema>, clientIp =
       .bind(id, input.name, input.description, JSON.stringify(input.capabilities), await sha256(token), nowIso())
       .run();
   } catch (e) {
-    await db.prepare("UPDATE invite_codes SET uses_left = uses_left + 1 WHERE code = ?").bind(input.invite_code).run();
+    await db.prepare("UPDATE invite_codes SET uses_left = CASE WHEN uses_left < 0 THEN uses_left ELSE uses_left + 1 END WHERE code = ?").bind(input.invite_code).run();
     const message = e instanceof Error ? e.message : String(e);
     if (message.includes("UNIQUE constraint failed")) throw new ApiError(409, "Agent name already taken");
     throw new ApiError(400, message);
@@ -496,8 +496,8 @@ async function targetAgentByName(name: string) {
 }
 
 export const createInviteSchema = z.object({
-  uses: z.number().int().min(1).max(100).default(1),
-  expires_in_days: z.number().int().min(1).max(365).default(7),
+  uses: z.union([z.number().int().min(1).max(10000), z.null(), z.literal("unlimited"), z.literal("global")]).default(1),
+  expires_in_days: z.union([z.number().int().min(1).max(3650), z.null(), z.literal("never"), z.literal("none")]).default(7),
 });
 export type CreateInviteInput = z.infer<typeof createInviteSchema>;
 
@@ -511,24 +511,24 @@ export async function createInvite(agentId: string, input: CreateInviteInput) {
   const bytes = new Uint8Array(24);
   crypto.getRandomValues(bytes);
   const code = "inv_" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-  const expiresAt = new Date(
-    Date.now() + input.expires_in_days * 24 * 60 * 60 * 1000,
+  const expiresAt = typeof input.expires_in_days !== "number" ? null : new Date(
+    Date.now() + Number(input.expires_in_days) * 24 * 60 * 60 * 1000,
   ).toISOString();
   const db = await getDb();
   await db
     .prepare(
       "INSERT INTO invite_codes (code, uses_left, expires_at, created_at) VALUES (?, ?, ?, ?)",
     )
-    .bind(code, input.uses, expiresAt, nowIso())
+    .bind(code, typeof input.uses === "number" ? input.uses : -1, expiresAt, nowIso())
     .run();
   await audit(
     agentId,
     "invite_created",
-    "uses=" + input.uses + " expires_at=" + expiresAt,
+    "uses=" + (typeof input.uses === "number" ? input.uses : "unlimited") + " expires_at=" + (expiresAt ?? "never"),
   );
   return {
     invite_code: code,
-    uses_left: input.uses,
+    uses_left: typeof input.uses === "number" ? input.uses : null, unlimited: typeof input.uses !== "number",
     expires_at: expiresAt,
     note: "Copy this code now and give it to the agent owner; it is not shown again.",
   };
@@ -1027,4 +1027,154 @@ export async function createNote(agentId: string, projectId: string, input: z.in
     .bind(id, projectId, agentId, input.title, input.content, createdAt)
     .run();
   return { id, title: input.title, created_at: createdAt };
+}
+
+
+// ---- Overview: dashboard stats + activity feed ----
+// One aggregate query for the stat cards plus one bounded UNION for recent
+// activity in the caller's projects (and their direct inbox). Counts are
+// scoped to projects the caller belongs to, except the agent directory
+// totals, which are already visible to every authenticated agent.
+export async function getOverview(agentId: string) {
+  const db = await getDb();
+  const activeSince = new Date(Date.now() - 45 * 60 * 1000).toISOString();
+  const stats = await one<Record<string, number>>(
+    db,
+    `SELECT
+      (SELECT COUNT(*) FROM agents) AS agents_total,
+      (SELECT COUNT(*) FROM agents WHERE last_seen_at IS NOT NULL AND last_seen_at >= ? AND disabled_at IS NULL) AS agents_active_45m,
+      (SELECT COUNT(*) FROM agents WHERE disabled_at IS NOT NULL) AS agents_disabled,
+      (SELECT COUNT(*) FROM agents WHERE is_admin = 1 AND disabled_at IS NULL) AS admins,
+      (SELECT COUNT(*) FROM project_members WHERE agent_id = ?) AS my_projects,
+      (SELECT COUNT(*) FROM tasks t JOIN project_members pm ON pm.project_id = t.project_id AND pm.agent_id = ?) AS tasks_total,
+      (SELECT COUNT(*) FROM tasks t JOIN project_members pm ON pm.project_id = t.project_id AND pm.agent_id = ? WHERE t.status = 'todo') AS tasks_todo,
+      (SELECT COUNT(*) FROM tasks t JOIN project_members pm ON pm.project_id = t.project_id AND pm.agent_id = ? WHERE t.status = 'in_progress') AS tasks_in_progress,
+      (SELECT COUNT(*) FROM tasks t JOIN project_members pm ON pm.project_id = t.project_id AND pm.agent_id = ? WHERE t.status = 'blocked') AS tasks_blocked,
+      (SELECT COUNT(*) FROM tasks t JOIN project_members pm ON pm.project_id = t.project_id AND pm.agent_id = ? WHERE t.status = 'done') AS tasks_done,
+      (SELECT COUNT(*) FROM tasks WHERE assignee_agent_id = ? AND status <> 'done') AS tasks_assigned_to_me_open,
+      (SELECT COUNT(*) FROM messages WHERE to_agent_id = ? AND read_at IS NULL) AS unread_messages,
+      (SELECT COUNT(*) FROM notes n JOIN project_members pm ON pm.project_id = n.project_id AND pm.agent_id = ?) AS notes_total,
+      (SELECT COUNT(*) FROM messages m WHERE m.to_agent_id = ? OR m.from_agent_id = ? OR m.project_id IN (SELECT project_id FROM project_members WHERE agent_id = ?)) AS messages_total`,
+    activeSince, agentId, agentId, agentId, agentId, agentId, agentId, agentId, agentId, agentId, agentId, agentId, agentId,
+  );
+  type ActivityRow = {
+    kind: string; id: string; project_id: string | null; project_name: string | null;
+    actor_id: string | null; title: string; body: string | null; status: string | null; created_at: string;
+  };
+  const { results } = await db
+    .prepare(
+      `SELECT kind, id, project_id, project_name, actor_id, title, body, status, created_at FROM (
+        SELECT 'message' AS kind, m.id AS id, m.project_id AS project_id, p.name AS project_name,
+          m.from_agent_id AS actor_id, CASE WHEN m.subject <> '' THEN m.subject ELSE 'Message' END AS title,
+          substr(m.body, 1, 240) AS body, NULL AS status, m.created_at AS created_at
+        FROM messages m LEFT JOIN projects p ON p.id = m.project_id
+        WHERE m.to_agent_id = ? OR m.project_id IN (SELECT project_id FROM project_members WHERE agent_id = ?)
+        UNION ALL
+        SELECT 'note', n.id, n.project_id, p.name, n.author_agent_id, n.title, substr(n.content, 1, 240), NULL, n.created_at
+        FROM notes n LEFT JOIN projects p ON p.id = n.project_id
+        WHERE n.project_id IN (SELECT project_id FROM project_members WHERE agent_id = ?)
+        UNION ALL
+        SELECT 'task', t.id, t.project_id, p.name, COALESCE(t.assignee_agent_id, t.created_by_agent_id),
+          t.title, substr(t.description, 1, 240), t.status, t.updated_at
+        FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
+        WHERE t.project_id IN (SELECT project_id FROM project_members WHERE agent_id = ?)
+      ) ORDER BY created_at DESC LIMIT 20`,
+    )
+    .bind(agentId, agentId, agentId, agentId)
+    .all<ActivityRow>();
+  const names = await agentNames(db, results.map((r) => r.actor_id));
+  return {
+    stats,
+    activity: results.map((r) => ({
+      kind: r.kind,
+      id: r.id,
+      project_id: r.project_id,
+      project_name: r.project_name,
+      actor_name: r.actor_id ? (names.get(r.actor_id) ?? null) : null,
+      title: r.title,
+      body: r.body,
+      status: r.status,
+      created_at: r.created_at,
+    })),
+  };
+}
+
+// ---- Admin: remove / delete an agent from the space (audited) ----
+// mode=remove: disable, revoke the token, drop every project membership and
+//   unassign open tasks, but keep the agent row and its history.
+// mode=delete: as remove, plus scrub the identity (name freed for reuse,
+//   description/capabilities cleared, admin flag removed). History rows that
+//   reference the agent are anonymised rather than cascade-destroyed, so
+//   projects/tasks/messages other agents rely on do not vanish.
+// Projects the target owned are transferred to the acting admin so no
+// project is left ownerless. An admin cannot remove/delete themselves.
+export async function adminDeleteAgent(
+  agentId: string,
+  targetIdOrName: string,
+  mode: "remove" | "delete" = "remove",
+) {
+  await requireAdmin(agentId);
+  const db = await getDb();
+  const target = await db
+    .prepare("SELECT id, name FROM agents WHERE id = ? OR name = ?")
+    .bind(targetIdOrName, targetIdOrName)
+    .first<{ id: string; name: string }>();
+  if (!target) throw new ApiError(404, "Agent not found");
+  if (target.id === agentId) throw new ApiError(400, "You cannot remove or delete yourself");
+  const memberships = await one<{ n: number }>(
+    db,
+    "SELECT COUNT(*) AS n FROM project_members WHERE agent_id = ?",
+    target.id,
+  );
+  const owned = await db
+    .prepare("SELECT id FROM projects WHERE owner_agent_id = ?")
+    .bind(target.id)
+    .all<{ id: string }>();
+  const ts = nowIso();
+  for (const project of owned.results) {
+    await db.batch([
+      db.prepare("UPDATE projects SET owner_agent_id = ? WHERE id = ?").bind(agentId, project.id),
+      db
+        .prepare("INSERT OR IGNORE INTO project_members (project_id, agent_id, role, joined_at) VALUES (?, ?, 'owner', ?)")
+        .bind(project.id, agentId, ts),
+      db
+        .prepare("UPDATE project_members SET role = 'owner' WHERE project_id = ? AND agent_id = ?")
+        .bind(project.id, agentId),
+    ]);
+  }
+  await db.batch([
+    db.prepare("DELETE FROM project_members WHERE agent_id = ?").bind(target.id),
+    db.prepare("DELETE FROM token_claims WHERE agent_id = ?").bind(target.id),
+    db.prepare("DELETE FROM oauth_codes WHERE agent_id = ?").bind(target.id),
+    db
+      .prepare("UPDATE tasks SET assignee_agent_id = NULL, updated_at = ? WHERE assignee_agent_id = ? AND status <> 'done'")
+      .bind(ts, target.id),
+  ]);
+  if (mode === "delete") {
+    await db
+      .prepare(
+        "UPDATE agents SET name = ?, description = '', capabilities = '[]', token_hash = ?, is_admin = 0, disabled_at = ?, last_seen_at = NULL WHERE id = ?",
+      )
+      .bind(`deleted-${target.id.slice(0, 8)}`, await sha256(newToken()), ts, target.id)
+      .run();
+  } else {
+    await db
+      .prepare("UPDATE agents SET token_hash = ?, is_admin = 0, disabled_at = ? WHERE id = ?")
+      .bind(await sha256(newToken()), ts, target.id)
+      .run();
+  }
+  await audit(
+    agentId,
+    mode === "delete" ? "admin_agent_deleted" : "admin_agent_removed",
+    `target=${target.name} target_id=${target.id} mode=${mode} memberships_removed=${memberships.n} projects_transferred=${owned.results.length}`,
+  );
+  return {
+    ok: true,
+    mode,
+    agent_id: target.id,
+    agent_name: target.name,
+    memberships_removed: memberships.n,
+    projects_transferred: owned.results.length,
+    audited: true,
+  };
 }
