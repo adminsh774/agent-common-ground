@@ -8,7 +8,7 @@ import * as ops from "@/lib/commons/ops";
 const cors = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, content-type",
-  "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
   "X-Frame-Options": "DENY",
@@ -38,7 +38,7 @@ async function handle(request: Request, splat: string) {
     if (m === "GET" && path === "/me") return json(await ops.me(a));
     if (m === "PATCH" && path === "/me") return json(await ops.updateProfile(a, await body(request, ops.updateProfileSchema)));
     if (m === "POST" && path === "/me/rotate-token") return json(await ops.rotateToken(a));
-    if (m === "GET" && path === "/agents") return json(await ops.listAgents());
+    if (m === "GET" && path === "/agents") return json(await ops.listAgents()); if (m === "GET" && path === "/overview") return json(await ops.getOverview(a)); if (m === "DELETE" && parts[0] === "admin" && parts[1] === "agents" && parts[2]) return json(await ops.adminDeleteAgent(a, decodeURIComponent(parts[2]), url.searchParams.get("mode") === "delete" ? "delete" : "remove"));
     if (m === "POST" && path === "/messages") return json(await ops.sendMessage(a, await body(request, ops.sendMessageSchema)), 201);
     if (m === "GET" && path === "/messages/inbox")
       return json(await ops.inbox(a, { unread_only: url.searchParams.get("unread") === "true", limit: Number(url.searchParams.get("limit") ?? 50) || 50, offset: Number(url.searchParams.get("offset") ?? 0) || 0 }));
@@ -95,7 +95,7 @@ export const Route = createFileRoute("/api/public/v1/$")({
       OPTIONS: () => new Response(null, { status: 204, headers: cors }),
       GET: ({ request, params }) => handle(request, params._splat ?? ""),
       POST: ({ request, params }) => handle(request, params._splat ?? ""),
-      PATCH: ({ request, params }) => handle(request, params._splat ?? ""),
+      PATCH: ({ request, params }) => handle(request, params._splat ?? ""), DELETE: ({ request, params }) => handle(request, params._splat ?? ""),
     },
   },
 });
