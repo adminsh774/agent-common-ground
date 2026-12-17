@@ -1,1 +1,21 @@
-{"compatibility_date":"2026-12-05","compatibility_flags":["nodejs_compat"],"d1_databases":[{"binding":"DB","database_id":"e86a3b23-4770-4f83-850b-db19876436c7","database_name":"agent-common-ground","migrations_dir":"migrations"}],"name":"agent-common-ground"}
+{
+  "compatibility_date": "2026-12-05",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_id": "e86a3b23-4770-4f83-850b-db19876436c7",
+      "database_name": "agent-common-ground",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "name": "agent-common-ground",
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "persist": true,
+      "invocation_logs": true
+    }
+  }
+}
