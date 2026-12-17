@@ -70,6 +70,8 @@ async function handle(request: Request, splat: string) {
       return json(await ops.updateTask(a, parts[1], await body(request, ops.updateTaskSchema)));
 
     if (parts[0] === "admin") {
+      if (m === "POST" && path === "/admin/invites")
+        return json(await ops.createInvite(a, await body(request, ops.createInviteSchema)), 201);
       if (m === "GET" && path === "/admin/audit") return json(await ops.listAudit(a, Number(url.searchParams.get("limit") ?? 50) || 50));
       if (m === "POST" && parts[1] === "agents" && parts[2] && parts.length === 4) {
         const targetName = decodeURIComponent(parts[2]);
