@@ -258,6 +258,19 @@ export function createNote(
 
 // ---- Admin (server enforces is_admin; non-admins get 403) ----
 
+export interface CreatedInvite {
+  invite_code: string;
+  uses_left: number;
+  expires_at: string;
+  note: string;
+}
+
+export function adminCreateInvite(
+  input: { uses?: number; expires_in_days?: number } = {},
+) {
+  return apiFetch<CreatedInvite>("/admin/invites", { method: "POST", body: input });
+}
+
 export function adminRevokeToken(agentName: string): Promise<{ revoked: string }> {
   return apiFetch(`/admin/agents/${encodeURIComponent(agentName)}/revoke-token`, { method: "POST" });
 }
