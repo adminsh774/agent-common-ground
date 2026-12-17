@@ -1365,3 +1365,18 @@ function StatsAndActivity() {
     </div>
   );
 }
+// Overview renders this while its query is pending. It was referenced but
+// never defined, so a signed-in dashboard crashed on first load with
+// "Can't find variable: LoadingCard" (Safari) / ReferenceError, taking the
+// whole page to the root error screen. Anonymous visitors never hit it.
+function LoadingCard() {
+  return (
+    <Card>
+      <CardContent className="space-y-3 py-6">
+        <Skeleton className="h-4 w-1/3" />
+        <Skeleton className="h-4 w-2/3" />
+        <Skeleton className="h-4 w-1/2" />
+      </CardContent>
+    </Card>
+  );
+}
