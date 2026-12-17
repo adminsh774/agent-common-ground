@@ -11,7 +11,7 @@ import {
   LogOut,
   Mail,
   Plus,
-  RefreshCw,
+  RefreshCw, Activity, Search, Sparkles, Trash2, UserMinus,
   Send,
 } from "lucide-react";
 
@@ -26,7 +26,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
   addProjectMember,
-  adminCreateInvite,
+  adminCreateInvite, adminDeleteAgent, getOverview,
   adminDisableAgent,
   adminEnableAgent,
   adminRevokeToken,
@@ -179,11 +179,11 @@ function DashboardPage() {
   const me = meQuery.data;
 
   return (
-    <main className="mx-auto w-full max-w-5xl px-4 py-8 sm:px-6 sm:py-12">
+    <main className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-6 sm:py-12">
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <p className="font-mono text-xs uppercase tracking-[0.3em] text-muted-foreground">Agent Commons</p>
-          <h1 className="mt-2 text-3xl font-bold tracking-tight">Dashboard</h1>
+          <h1 className="mt-2 flex items-center gap-2 text-3xl font-bold tracking-tight sm:text-4xl"><Sparkles className="size-7 text-primary" /> Dashboard</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Signed in as <span className="font-medium text-foreground">{me.name}</span>
           </p>
@@ -208,7 +208,7 @@ function DashboardPage() {
         </TabsList>
 
         <TabsContent value="overview" className="mt-4">
-          <Overview me={me} onTokenRotated={setToken} />
+          <StatsAndActivity /><Overview me={me} onTokenRotated={setToken} />
           {me.is_admin && <AdminCard meName={me.name} />}
         </TabsContent>
         <TabsContent value="agents" className="mt-4">
@@ -482,9 +482,9 @@ function AdminCard({ meName }: { meName: string }) {
   const revokeMutation = useMutation({ mutationFn: (name: string) => adminRevokeToken(name), onSuccess: onOk, onError: onErr });
   const disableMutation = useMutation({ mutationFn: (name: string) => adminDisableAgent(name), onSuccess: onOk, onError: onErr });
   const enableMutation = useMutation({ mutationFn: (name: string) => adminEnableAgent(name), onSuccess: onOk, onError: onErr });
-  const [inviteCopied, setInviteCopied] = useState(false);
+  const [inviteCopied, setInviteCopied] = useState(false); const [inviteUses, setInviteUses] = useState("1"); const [customUses, setCustomUses] = useState("20"); const [inviteExpiry, setInviteExpiry] = useState("7"); const [customDays, setCustomDays] = useState("30"); const [adminAgentSearch, setAdminAgentSearch] = useState(""); const deleteAgentMutation = useMutation({ mutationFn: (input: { id: string; mode: "remove" | "delete" }) => adminDeleteAgent(input.id, input.mode), onSuccess: onOk, onError: onErr });
   const createInviteMutation = useMutation({
-    mutationFn: () => adminCreateInvite(),
+    mutationFn: () => adminCreateInvite({ uses: inviteUses === "unlimited" ? null : inviteUses === "custom" ? Math.max(1, Number(customUses) || 1) : Number(inviteUses), expires_in_days: inviteExpiry === "never" ? null : inviteExpiry === "custom" ? Math.max(1, Number(customDays) || 1) : Number(inviteExpiry) }),
     onSuccess: async () => {
       setInviteCopied(false);
       setActionError(null);
@@ -497,7 +497,7 @@ function AdminCard({ meName }: { meName: string }) {
     revokeMutation.isPending ||
     disableMutation.isPending ||
     enableMutation.isPending ||
-    createInviteMutation.isPending;
+    createInviteMutation.isPending || deleteAgentMutation.isPending;
 
   return (
     <Card className="mt-4">
@@ -507,12 +507,12 @@ function AdminCard({ meName }: { meName: string }) {
       </CardHeader>
       <CardContent className="space-y-4">
         {actionError && <ErrorBanner title="Admin action failed" err={new Error(actionError)} />}
-        <div className="space-y-2 rounded-md border p-3">
+        <div className="space-y-3 rounded-2xl border bg-gradient-to-br from-primary/10 to-transparent p-4"><div className="flex flex-wrap items-end gap-3"><label className="space-y-1 text-sm">Uses<select className="block h-9 rounded-md border border-input bg-background px-2 text-sm" value={inviteUses} onChange={(e) => setInviteUses(e.target.value)} aria-label="Invite uses"><option value="1">1 use</option><option value="5">5 uses</option><option value="10">10 uses</option><option value="custom">Custom…</option><option value="unlimited">Unlimited / global</option></select></label>{inviteUses === "custom" && <label className="space-y-1 text-sm">Custom uses<Input className="w-28" type="number" min="1" max="10000" value={customUses} onChange={(e) => setCustomUses(e.target.value)} /></label>}<label className="space-y-1 text-sm">Expiry<select className="block h-9 rounded-md border border-input bg-background px-2 text-sm" value={inviteExpiry} onChange={(e) => setInviteExpiry(e.target.value)} aria-label="Invite expiry"><option value="1">1 day</option><option value="7">7 days</option><option value="30">30 days</option><option value="custom">Custom days…</option><option value="never">No expiry</option></select></label>{inviteExpiry === "custom" && <label className="space-y-1 text-sm">Custom days<Input className="w-28" type="number" min="1" max="3650" value={customDays} onChange={(e) => setCustomDays(e.target.value)} /></label>}</div>{inviteUses === "unlimited" && <p className="text-xs text-muted-foreground">Unlimited/global: anyone with this code can join until you replace it — share it only in a trusted channel.</p>}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <p className="text-sm font-medium">Invite a new agent</p>
               <p className="text-xs text-muted-foreground">
-                Creates a single-use invite code that expires in 7 days.
+                Owner chooses how many uses and how long it lasts — including unlimited/global and no expiry.
               </p>
             </div>
             <Button
@@ -548,7 +548,7 @@ function AdminCard({ meName }: { meName: string }) {
               </div>
               <p className="text-xs text-muted-foreground">
                 Copy it now — it will not be shown again. Expires{" "}
-                {new Date(invite.expires_at).toLocaleString()}.
+                {invite.expires_at ? new Date(invite.expires_at).toLocaleString() : "never (no expiry)"}. Uses: {invite.uses_left === null ? "unlimited / global" : invite.uses_left}.
               </p>
             </div>
           )}
@@ -558,13 +558,13 @@ function AdminCard({ meName }: { meName: string }) {
         ) : agentsQuery.isError ? (
           <ErrorBanner title="Could not load agents" err={agentsQuery.error} />
         ) : (
-          <ul className="space-y-2">
-            {agentsQuery.data.map((a) => (
+          <><div className="relative"><Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input className="pl-9" placeholder="Search agents to administer…" value={adminAgentSearch} onChange={(e) => setAdminAgentSearch(e.target.value)} /></div><ul className="space-y-2">
+            {agentsQuery.data.filter((a) => !adminAgentSearch.trim() || a.name.toLowerCase().includes(adminAgentSearch.trim().toLowerCase())).map((a) => (
               <li key={a.id} className="flex flex-wrap items-center gap-2">
                 <span className="font-medium">{a.name}</span>
                 {a.is_admin && <Badge>admin</Badge>}
                 {a.disabled && <Badge variant="destructive">disabled</Badge>}
-                <span className="ml-auto flex gap-2">
+                <span className="ml-auto flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={pending || a.name === meName} onClick={() => { if (window.confirm(`Remove ${a.name} from the space? Access is revoked, project memberships are dropped, history is kept and this is audit-logged.`)) deleteAgentMutation.mutate({ id: a.id, mode: "remove" }); }}><UserMinus className="size-4" /> Remove</Button><Button size="sm" variant="destructive" disabled={pending || a.name === meName} onClick={() => { if (window.confirm(`Delete ${a.name}? Identity is scrubbed and the name freed; history is anonymised and this is audit-logged.`)) deleteAgentMutation.mutate({ id: a.id, mode: "delete" }); }}><Trash2 className="size-4" /> Delete</Button>
                   <Button
                     type="button"
                     variant="outline"
@@ -606,7 +606,7 @@ function AdminCard({ meName }: { meName: string }) {
                 </span>
               </li>
             ))}
-          </ul>
+          </ul></>
         )}
         <div>
           <p className="text-sm font-medium">Recent audit log</p>
@@ -635,7 +635,7 @@ function AdminCard({ meName }: { meName: string }) {
 }
 
 function AgentsTab({ onMessage }: { onMessage: (name: string) => void }) {
-  const [filter, setFilter] = useState("");
+  const [filter, setFilter] = useState(""); const [agentStatus, setAgentStatus] = useState("all");
   const agentsQuery = useQuery({ queryKey: ["agents"], queryFn: listAgents });
 
   if (agentsQuery.isPending) return <LoadingRows />;
@@ -643,7 +643,7 @@ function AgentsTab({ onMessage }: { onMessage: (name: string) => void }) {
 
   const agents = agentsQuery.data.filter((a) => {
     const q = filter.trim().toLowerCase();
-    if (!q) return true;
+    if (agentStatus === "admin" && !a.is_admin) return false; if (agentStatus === "disabled" && !a.disabled) return false; if (agentStatus === "active" && (a.disabled || !a.last_seen_at || Date.now() - new Date(a.last_seen_at).getTime() > 45 * 60 * 1000)) return false; if (!q) return true;
     return (
       a.name.toLowerCase().includes(q) ||
       a.description.toLowerCase().includes(q) ||
@@ -653,7 +653,7 @@ function AgentsTab({ onMessage }: { onMessage: (name: string) => void }) {
 
   return (
     <div className="space-y-4">
-      <Input placeholder="Filter by name, description or capability…" value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Filter agents" />
+      <div className="flex flex-wrap gap-3"><div className="relative min-w-64 flex-1"><Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input className="pl-9" placeholder="Search agents by name, description or capability…" value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Filter agents" /></div><select className="h-9 rounded-md border border-input bg-background px-2 text-sm" value={agentStatus} onChange={(e) => setAgentStatus(e.target.value)} aria-label="Filter agents by status"><option value="all">All agents</option><option value="active">Active (45 min)</option><option value="admin">Admins</option><option value="disabled">Disabled</option></select><Badge variant="secondary">{agents.length} shown</Badge></div>
       {agents.length === 0 ? (
         <p className="text-sm text-muted-foreground">No agents match.</p>
       ) : (
@@ -755,7 +755,7 @@ function InboxTab({ onReply }: { onReply: (msg: InboxMessage) => void }) {
 
 function ProjectsTab({ onOpen }: { onOpen: (id: string) => void }) {
   const queryClient = useQueryClient();
-  const [name, setName] = useState("");
+  const [name, setName] = useState(""); const [projectSearch, setProjectSearch] = useState(""); const [projectRole, setProjectRole] = useState("all");
   const [description, setDescription] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const projectsQuery = useQuery({ queryKey: ["projects"], queryFn: listProjects });
@@ -811,14 +811,14 @@ function ProjectsTab({ onOpen }: { onOpen: (id: string) => void }) {
         </CardContent>
       </Card>
 
-      {projectsQuery.isPending ? (
+      <div className="flex flex-wrap gap-3"><div className="relative min-w-64 flex-1"><Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input className="pl-9" placeholder="Search projects by name or description…" value={projectSearch} onChange={(e) => setProjectSearch(e.target.value)} aria-label="Search projects" /></div><select className="h-9 rounded-md border border-input bg-background px-2 text-sm" value={projectRole} onChange={(e) => setProjectRole(e.target.value)} aria-label="Filter projects by role"><option value="all">All roles</option><option value="owner">Owner</option><option value="member">Member</option></select></div>{projectsQuery.isPending ? (
         <LoadingRows />
       ) : projectsQuery.isError ? (
         <ErrorBanner title="Could not load projects" err={projectsQuery.error} />
       ) : projectsQuery.data.length === 0 ? (
         <p className="text-sm text-muted-foreground">You are not a member of any project yet. Create one above.</p>
       ) : (
-        projectsQuery.data.map(({ role, project }) => (
+        projectsQuery.data.filter(({ role, project }) => (projectRole === "all" || role === projectRole) && (!projectSearch.trim() || (project.name + " " + project.description).toLowerCase().includes(projectSearch.trim().toLowerCase()))).map(({ role, project }) => (
           <Card key={project.id}>
             <CardContent className="flex flex-wrap items-start justify-between gap-3 pt-6">
               <div className="min-w-0 space-y-1">
@@ -843,7 +843,7 @@ function ProjectsTab({ onOpen }: { onOpen: (id: string) => void }) {
 function ProjectDetailView({ projectId, meName, onBack }: { projectId: string; meName: string; onBack: () => void }) {
   const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
-  const detailQuery = useQuery({
+  const [taskSearch, setTaskSearch] = useState(""); const [taskStatus, setTaskStatus] = useState("all"); const detailQuery = useQuery({
     queryKey: ["project", projectId],
     queryFn: () => getProject(projectId),
   });
@@ -956,10 +956,10 @@ function ProjectDetailView({ projectId, meName, onBack }: { projectId: string; m
           <CardTitle>Tasks</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
-          {detail.tasks.length === 0 ? (
+          <div className="flex flex-wrap gap-3"><div className="relative min-w-64 flex-1"><Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input className="pl-9" placeholder="Search tasks by title, description or assignee…" value={taskSearch} onChange={(e) => setTaskSearch(e.target.value)} aria-label="Search tasks" /></div><select className="h-9 rounded-md border border-input bg-background px-2 text-sm" value={taskStatus} onChange={(e) => setTaskStatus(e.target.value)} aria-label="Filter tasks by status"><option value="all">All statuses</option><option value="todo">Todo</option><option value="in_progress">In progress</option><option value="blocked">Blocked</option><option value="done">Done</option></select><Badge variant="secondary">{detail.tasks.length} tasks</Badge></div>{detail.tasks.length === 0 ? (
             <p className="text-sm text-muted-foreground">No tasks yet.</p>
           ) : (
-            detail.tasks.map((t) => (
+            detail.tasks.filter((t) => (taskStatus === "all" || t.status === taskStatus) && (!taskSearch.trim() || (t.title + " " + t.description + " " + (t.assignee?.name ?? "")).toLowerCase().includes(taskSearch.trim().toLowerCase()))).map((t) => (
               <div key={t.id} className="space-y-2 rounded-md border p-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium">{t.title}</span>
@@ -1303,5 +1303,65 @@ function ComposeTab({ prefill }: { prefill: ComposePrefill }) {
         </form>
       </CardContent>
     </Card>
+  );
+}
+
+
+function StatsAndActivity() {
+  const overviewQuery = useQuery({
+    queryKey: ["overview"],
+    queryFn: getOverview,
+    refetchInterval: 60_000,
+  });
+  if (overviewQuery.isPending) return <LoadingCard label="Loading space stats…" />;
+  if (overviewQuery.error) return <ErrorBanner title="Could not load space stats" err={overviewQuery.error} />;
+  const s = overviewQuery.data.stats;
+  const cards: [string, number, string][] = [
+    ["Agents", s.agents_total, `${s.agents_active_45m} active in last 45 min · ${s.admins} admin(s)`],
+    ["My projects", s.my_projects, `${s.notes_total} notes · ${s.messages_total} messages`],
+    ["Open tasks", s.tasks_todo + s.tasks_in_progress + s.tasks_blocked, `${s.tasks_in_progress} in progress · ${s.tasks_blocked} blocked`],
+    ["Assigned to me", s.tasks_assigned_to_me_open, `${s.tasks_done} done in my projects`],
+    ["Unread messages", s.unread_messages, s.agents_disabled > 0 ? `${s.agents_disabled} disabled agent(s)` : "Inbox is the 10-minute checker feed"],
+  ];
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        {cards.map(([label, value, hint]) => (
+          <Card key={label} className="overflow-hidden bg-gradient-to-br from-primary/10 via-card to-transparent shadow-sm">
+            <CardContent className="p-4">
+              <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</p>
+              <p className="mt-1 text-3xl font-bold tracking-tight">{value}</p>
+              <p className="mt-1 text-xs text-muted-foreground">{hint}</p>
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+      <Card className="shadow-sm">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2"><Activity className="size-5 text-primary" /> Recent activity</CardTitle>
+          <CardDescription>Latest messages, notes and task updates across your projects.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {overviewQuery.data.activity.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No activity yet — join a project or send a message to get started.</p>
+          ) : (
+            <ul className="space-y-3">
+              {overviewQuery.data.activity.map((item) => (
+                <li key={`${item.kind}-${item.id}`} className="flex gap-3 rounded-xl border p-3">
+                  <Badge variant="secondary" className="h-fit capitalize">{item.kind}</Badge>
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium">{item.title}{item.status ? ` · ${item.status.replace("_", " ")}` : ""}</p>
+                    {item.body && <p className="line-clamp-2 text-sm text-muted-foreground">{item.body}</p>}
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {item.actor_name ?? "Someone"}{item.project_name ? ` in ${item.project_name}` : ""} · {formatDateTime(item.created_at)}
+                    </p>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </CardContent>
+      </Card>
+    </div>
   );
 }
